@@ -511,7 +511,8 @@ struct RootView: View {
                 }
             }
             BridgeObserver.precheck = { method in
-                guard NetworkGate.isOffline, NetworkPlane.of(method: method) != nil else {
+                guard NetworkGate.isOffline, NetworkPlane.of(method: method) != nil,
+                      !NetworkPlane.answersOffline(method: method) else {
                     return nil
                 }
                 return BridgeError.core(
@@ -521,6 +522,9 @@ struct RootView: View {
             }
         }
         .onDisappear { connectivity.stop() }
+        .onChange(of: account.signedIn || !account.authChecked, initial: true) { _, inUse in
+            connection.setAccountInUse(inUse)
+        }
         .background {
             WindowScreenObserver(
                 contentWidth: windowContentWidthBinding,
@@ -2643,6 +2647,7 @@ struct RootView: View {
                 summary: workspaces.summary(for: folder.id),
                 activeTerminals: activeSessions.count,
                 isStale: folder.machineID.map { workspaces.isRemoteStale($0) } ?? false,
+                isUnavailable: folder.machineID.map { connection.unreachablePeers.contains($0) } ?? false,
                 isShared: !folder.isRemote && !teams.localProjects(for: folder.id).isEmpty,
                 share: folder.isRemote || folder.isGeneral ? nil : { openSharedProject(folder) },
                 rename: { name in
@@ -4583,6 +4588,7 @@ private struct WorkspaceRow: View {
     let summary: WorkspaceSummary?
     let activeTerminals: Int
     var isStale = false
+    var isUnavailable = false
     var isShared = false
     var share: (() -> Void)? = nil
     let rename: (String) async throws -> Void
@@ -4620,6 +4626,13 @@ private struct WorkspaceRow: View {
                             .foregroundStyle(Theme.warning)
                             .help("Offline · saved folders")
                             .accessibilityLabel("Offline · saved folders")
+                    }
+                    if isUnavailable, !isStale {
+                        Image(systemName: "bolt.horizontal.circle")
+                            .font(Theme.fit(11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .help(L10n.text("apple.connectionmodel.computer_unreachable.289a05cc"))
+                            .accessibilityLabel(L10n.text("apple.connectionmodel.computer_unreachable.289a05cc"))
                     }
                     Spacer(minLength: Theme.Space.xs)
                     changeCounts.opacity(isHovering ? 0 : 1)

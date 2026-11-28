@@ -17,10 +17,12 @@ desktop is a review build. Newest first.
 ### Changed
 
 - Dot Waves no longer has floating white dots, and tool steps stay readable over either chat background.
+- On Mac, sidebar notices close on their own after 10 seconds, and a computer that can't be reached shows an icon on its projects instead of a notice.
 
 ### Fixed
 
 - tokenstat no longer opens a Google sign-in page in your browser on its own, which could happen right after your computer started.
+- Your own chats load when you're offline or signed out.
 - On Mac, moving between chats with the arrow keys shows each chat at once instead of a loading screen.
 - On Mac, iPhone and iPad, turning a chat background on or off no longer reloads the chat.
 - On Mac, iPhone and iPad, a chat that can't load offline keeps showing its saved messages instead of going blank.

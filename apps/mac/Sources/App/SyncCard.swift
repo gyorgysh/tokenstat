@@ -95,5 +95,8 @@ struct SyncCard: View {
         )
         .padding(.horizontal, Theme.Space.s)
         .padding(.bottom, Theme.Space.s)
+        .closesAfter(id: "\(title)-\(subtitle)-\(spinner)") {
+            if !spinner { account.dismissSyncNotice() }
+        }
     }
 }

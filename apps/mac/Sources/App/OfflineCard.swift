@@ -45,7 +45,8 @@ struct OfflineCard: View {
             )
             .padding(.horizontal, Theme.Space.s)
             .padding(.bottom, Theme.Space.s)
-        } else if let connection, connection.severity != .ok, !connection.isDismissed {
+            .closesAfter(id: "offline") { connectivity.dismissOffline() }
+        } else if let connection, connection.serviceFailing, !connection.isDismissed {
             HStack(spacing: Theme.Space.s) {
                 Image(systemName: connection.serviceFailing
                     ? "exclamationmark.icloud"
@@ -84,10 +85,21 @@ struct OfflineCard: View {
             )
             .padding(.horizontal, Theme.Space.s)
             .padding(.bottom, Theme.Space.s)
+            .closesAfter(id: connection.title) { connection.dismiss() }
         }
     }
 
     private static var retrySeconds: Int {
         Int(ConnectivityModel.retryInterval.components.seconds)
+    }
+}
+
+extension View {
+    func closesAfter(seconds: Int = 10, id: some Equatable, _ close: @escaping @MainActor () -> Void) -> some View {
+        task(id: id) {
+            try? await Task.sleep(for: .seconds(seconds))
+            guard !Task.isCancelled else { return }
+            close()
+        }
     }
 }

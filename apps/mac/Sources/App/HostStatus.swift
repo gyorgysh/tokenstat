@@ -37,6 +37,10 @@ struct HostStatusCard: View {
                 )
             }
         }
+        .closesAfter(id: "\(isRecovering)-\(String(describing: issue))") {
+            isRecovering = false
+            issue = nil
+        }
         .onReceive(signal(.hostRecoveryStarted)) { _ in
             isRecovering = true
             issue = nil

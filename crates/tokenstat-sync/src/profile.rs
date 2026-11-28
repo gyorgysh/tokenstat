@@ -596,7 +596,7 @@ pub(crate) fn decode_status_response(
     Ok(status_from_value(host, raw))
 }
 /// Shared decoding for a status reply obtained with captured credentials.
-pub(crate) fn status_from_value(host: String, raw: Value) -> StatusResult {
+pub fn status_from_value(host: String, raw: Value) -> StatusResult {
     let handle = raw
         .get("handle")
         .and_then(|v| v.as_str())

@@ -94,7 +94,33 @@ impl AccountSnapshot {
             .client
             .as_ref()
             .ok_or_else(|| ProfileError::Message(tokenstat_sync::profile::NOT_LOGGED_IN.into()))?;
-        let status = client.account_status()?;
+        let status = match client.account_status() {
+            Ok(status) => {
+                saved_status::remember(&client.authentication_id(), &status);
+                status
+            }
+            Err(error) if error.is_unauthenticated() => {
+                saved_status::forget();
+                return Err(error);
+            }
+            Err(error) => {
+                let remembered = cache
+                    .lock()
+                    .ok()
+                    .and_then(|guard| {
+                        guard
+                            .as_ref()
+                            .filter(|(id, _)| id == &self.id)
+                            .map(|(_, status)| status.clone())
+                    })
+                    .or_else(|| saved_status::recall(&client.authentication_id()));
+                let Some(status) = remembered else {
+                    return Err(error);
+                };
+                self.ensure_current().map_err(ProfileError::Message)?;
+                return Ok(status);
+            }
+        };
         self.ensure_current().map_err(ProfileError::Message)?;
         let mut guard = cache
             .lock()
@@ -215,6 +241,65 @@ pub(crate) fn with_snapshot<T>(
     let result = action();
     check_current()?;
     result
+}
+
+pub(crate) mod saved_status {
+    use serde_json::{Value, json};
+    use std::path::PathBuf;
+    use tokenstat_sync::profile::StatusResult;
+
+    fn path() -> Option<PathBuf> {
+        tokenstat_paths::data_dir().map(|dir| dir.join("account").join("last-status.json"))
+    }
+
+    pub(crate) fn remember(owner: &str, status: &StatusResult) {
+        let Some(path) = path() else { return };
+        let saved = json!({"owner": owner, "host": status.host, "raw": status.raw});
+        let _ = tokenstat_sync::snapshot::write_private_atomically(&path, &saved.to_string());
+    }
+
+    pub(crate) fn recall(owner: &str) -> Option<StatusResult> {
+        let text = std::fs::read_to_string(path()?).ok()?;
+        let saved: Value = serde_json::from_str(&text).ok()?;
+        if saved.get("owner").and_then(Value::as_str) != Some(owner) {
+            return None;
+        }
+        let host = saved.get("host")?.as_str()?.to_string();
+        let raw = saved.get("raw")?.clone();
+        raw.is_object()
+            .then(|| tokenstat_sync::profile::status_from_value(host, raw))
+    }
+
+    pub(crate) fn forget() {
+        if let Some(path) = path() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod saved_status_tests {
+    use super::saved_status;
+    use serde_json::json;
+
+    #[test]
+    fn only_the_same_login_reads_it_back_and_sign_out_removes_it() {
+        if tokenstat_paths::data_dir().is_none() {
+            return;
+        }
+        let status = tokenstat_sync::profile::status_from_value(
+            "https://mock.example".into(),
+            json!({"handle": "alice", "id": "acct-a", "machines": []}),
+        );
+        saved_status::remember("owner-a", &status);
+        let back = saved_status::recall("owner-a").expect("same login reads it");
+        assert_eq!(back.handle.as_deref(), Some("alice"));
+        assert_eq!(back.account_id.as_deref(), Some("acct-a"));
+        assert_eq!(back.host, "https://mock.example");
+        assert!(saved_status::recall("owner-b").is_none());
+        saved_status::forget();
+        assert!(saved_status::recall("owner-a").is_none());
+    }
 }
 
 #[cfg(test)]

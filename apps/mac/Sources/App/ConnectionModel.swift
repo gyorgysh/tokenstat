@@ -35,6 +35,10 @@ extension NetworkPlane {
         if method.hasPrefix("account.") || method.hasPrefix("sync") { return .account }
         return nil
     }
+
+    static func answersOffline(method: String) -> Bool {
+        method == "account.status"
+    }
 }
 
 enum NetworkClassifier {
@@ -189,7 +193,20 @@ final class ConnectionModel {
         return L10n.text("apple.connectionmodel.everything_is_answering.0be29a29")
     }
 
+    private(set) var accountInUse = true
+
+    func setAccountInUse(_ inUse: Bool) {
+        guard accountInUse != inUse else { return }
+        accountInUse = inUse
+        if !inUse {
+            serviceFailures = 0
+            serviceFailing = false
+            clearDismissalIfWell()
+        }
+    }
+
     func note(plane: NetworkPlane, peer: String?, failure: Error?) {
+        if plane == .account, !accountInUse { return }
         guard let failure else {
             switch plane {
             case .account:

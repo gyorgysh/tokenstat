@@ -215,7 +215,8 @@ struct ClientRootView: View {
                 }
             }
             BridgeObserver.precheck = { method in
-                guard NetworkGate.isOffline, NetworkPlane.of(method: method) != nil else {
+                guard NetworkGate.isOffline, NetworkPlane.of(method: method) != nil,
+                      !NetworkPlane.answersOffline(method: method) else {
                     return nil
                 }
                 return BridgeError.core(
@@ -350,6 +351,9 @@ struct ClientRootView: View {
             ecosystemNavigation.receive(url)
         }
         .onChange(of: ecosystemNavigation.pending, initial: true) { _, _ in openEcosystemDestination() }
+        .onChange(of: account.signedIn || !account.authChecked, initial: true) { _, inUse in
+            connection.setAccountInUse(inUse)
+        }
         .onChange(of: account.signedIn) { _, signedIn in
             openEcosystemDestination()
             if !signedIn {

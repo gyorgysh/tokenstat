@@ -1650,6 +1650,7 @@ fn dispatch(s: &mut Session, method: &str, params: &str) -> Result<Value, Dispat
             })
             .envelope()?;
 
+            crate::account_session::saved_status::forget();
             crate::account_activity::invalidate();
             with_session(s, |b| {
                 b.pending_login = None;
