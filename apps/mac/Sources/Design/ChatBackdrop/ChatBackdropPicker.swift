@@ -107,9 +107,6 @@ struct ChatBackdropLayer: ViewModifier {
     @Environment(\.colorScheme) private var scheme
 
     func body(content: Content) -> some View {
-        // One structure whatever the setting: a branch here would give the
-        // whole chat pane a new identity on every toggle and throw away its
-        // scroll position, opening state and focus.
         let scene = appearance.backdropScene
         content
             .background {
@@ -127,10 +124,6 @@ extension EnvironmentValues {
     @Entry var chatBackdropOn = false
 }
 
-/// Steps and the working line have no card of their own, so over a moving
-/// background they get a strip of the page colour that keeps them readable.
-/// A plain fill rather than a material: a blur would be recomputed for every
-/// visible row on every frame of the animation.
 struct ChatStepBacking: ViewModifier {
     var enabled: Bool
     @Environment(\.chatBackdropOn) private var backdrop

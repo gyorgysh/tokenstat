@@ -342,9 +342,12 @@ impl VaultClient {
     }
 
     pub fn account_status(&self) -> Result<profile::StatusResult, ProfileError> {
-        let (status, bytes) = self
-            .raw_response(Method::GET, "/api/v1/me", None)
-            .map_err(|error| ProfileError::Message(error.to_string()))?;
+        let (status, bytes) =
+            self.raw_response(Method::GET, "/api/v1/me", None)
+                .map_err(|error| match error {
+                    VaultError::Http(error) => ProfileError::Http(error),
+                    other => ProfileError::Message(other.to_string()),
+                })?;
         profile::decode_status_response(
             self.authentication.host.clone(),
             status,

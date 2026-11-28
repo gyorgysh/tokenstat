@@ -103,7 +103,7 @@ impl AccountSnapshot {
                 saved_status::forget();
                 return Err(error);
             }
-            Err(error) => {
+            Err(error) if error.is_unreachable() => {
                 let remembered = cache
                     .lock()
                     .ok()
@@ -120,6 +120,7 @@ impl AccountSnapshot {
                 self.ensure_current().map_err(ProfileError::Message)?;
                 return Ok(status);
             }
+            Err(error) => return Err(error),
         };
         self.ensure_current().map_err(ProfileError::Message)?;
         let mut guard = cache
@@ -254,8 +255,11 @@ pub(crate) mod saved_status {
 
     pub(crate) fn remember(owner: &str, status: &StatusResult) {
         let Some(path) = path() else { return };
-        let saved = json!({"owner": owner, "host": status.host, "raw": status.raw});
-        let _ = tokenstat_sync::snapshot::write_private_atomically(&path, &saved.to_string());
+        let saved = json!({"owner": owner, "host": status.host, "raw": status.raw}).to_string();
+        if std::fs::read_to_string(&path).is_ok_and(|current| current == saved) {
+            return;
+        }
+        let _ = tokenstat_sync::snapshot::write_private_atomically(&path, &saved);
     }
 
     pub(crate) fn recall(owner: &str) -> Option<StatusResult> {
@@ -281,6 +285,18 @@ pub(crate) mod saved_status {
 mod saved_status_tests {
     use super::saved_status;
     use serde_json::json;
+
+    #[test]
+    fn only_server_outages_count_as_unreachable() {
+        use tokenstat_sync::profile::ProfileError;
+        let outage =
+            ProfileError::Message("status request failed (503 Service Unavailable): ".into());
+        let refused = ProfileError::Message("status request failed (404 Not Found): ".into());
+        assert!(outage.is_unreachable());
+        assert!(!refused.is_unreachable());
+        assert!(!ProfileError::MachineNotRegistered.is_unreachable());
+        assert!(!ProfileError::Message("this account is suspended".into()).is_unreachable());
+    }
 
     #[test]
     fn only_the_same_login_reads_it_back_and_sign_out_removes_it() {

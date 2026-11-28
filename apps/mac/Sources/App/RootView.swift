@@ -22,6 +22,7 @@ struct RootView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var route: Route = .global(.home)
+    @State private var chatWarmTask: Task<Void, Never>?
     @State private var showWorkSearch = false
     @State private var ecosystemSearchTerm = ""
     @State private var ecosystemNavigation = EcosystemNavigation.shared
@@ -2543,10 +2544,14 @@ struct RootView: View {
         }
         openChatEntry(rows[next])
         let count = rows.count
-        let nearby = [step, 2 * step, 3 * step, -step].map { rows[((next + $0) % count + count) % count] }
-            .filter { $0.conversation.id != rows[next].conversation.id }
-        Task {
+        var seen: Set<String> = [rows[next].conversation.id]
+        let nearby = [step, 2 * step, 3 * step, -step]
+            .map { rows[((next + $0) % count + count) % count] }
+            .filter { seen.insert($0.conversation.id).inserted }
+        chatWarmTask?.cancel()
+        chatWarmTask = Task {
             for entry in nearby {
+                guard !Task.isCancelled else { return }
                 await chat.warmConversationPreview(entry.conversation, in: entry.folder.id)
             }
         }
@@ -4624,8 +4629,8 @@ private struct WorkspaceRow: View {
                     if isStale {
                         Image(systemName: "wifi.slash")
                             .foregroundStyle(Theme.warning)
-                            .help("Offline · saved folders")
-                            .accessibilityLabel("Offline · saved folders")
+                            .help(L10n.text("apple.rootview.offline_saved_folders"))
+                            .accessibilityLabel(L10n.text("apple.rootview.offline_saved_folders"))
                     }
                     if isUnavailable, !isStale {
                         Image(systemName: "bolt.horizontal.circle")

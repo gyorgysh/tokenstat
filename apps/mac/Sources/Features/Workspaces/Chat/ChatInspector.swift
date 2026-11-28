@@ -172,7 +172,7 @@ struct ChatInspector: View {
 
     @ViewBuilder
     private var changesCard: some View {
-        if let changes = ChatTurnChanges.merged(model.transcriptItems) {
+        if let changes = model.chatChanges {
             ChatSetupSection(title: L10n.text("apple.chatinspector.changes.title"), icon: .compare,
                              summary: L10n.text("apple.chatinspector.changes.summary", "\(changes.files.count)"),
                              primary: HStack(spacing: 6) {

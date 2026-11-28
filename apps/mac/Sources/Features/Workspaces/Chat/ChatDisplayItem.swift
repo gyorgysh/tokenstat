@@ -268,7 +268,6 @@ struct ChatTurnChanges: Equatable, Sendable {
     var added: UInt64 { files.reduce(0) { $0 + $1.added } }
     var removed: UInt64 { files.reduce(0) { $0 + $1.removed } }
 
-    /// Every file the loaded turns changed, one row per path with its totals.
     static func merged(_ items: [ChatDisplayItem]) -> ChatTurnChanges? {
         var order: [String] = []
         var byPath: [String: File] = [:]

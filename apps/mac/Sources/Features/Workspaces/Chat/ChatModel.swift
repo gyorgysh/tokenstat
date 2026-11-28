@@ -920,8 +920,6 @@ final class ChatModel {
     private(set) var recentMessagePreview: [ChatDisplayItem] = [] {
         didSet { previewRevision &+= 1 }
     }
-    /// The last rows seen stay up, read-only, when opening fails with nothing
-    /// live or saved to replace them, rather than the chat going blank.
     private(set) var holdsPreviewOffline = false
     @ObservationIgnored private var previewRevision: UInt64 = 0
     private struct PreviewFoldKey: Equatable {
@@ -1128,6 +1126,30 @@ final class ChatModel {
     var isShowingCachedTranscript: Bool {
         (openingConversation || holdsPreviewOffline) && !recentMessagePreview.isEmpty
     }
+    private struct ChangesKey: Equatable {
+        var events: UInt64
+        var preview: UInt64
+        var cached: Bool
+        var detail: ChatDetail
+        var open: Bool
+        var toggled: Set<String>
+    }
+    @ObservationIgnored private var changesKey: ChangesKey?
+    @ObservationIgnored private var changesCache: ChatTurnChanges?
+
+    var chatChanges: ChatTurnChanges? {
+        _ = events.count
+        _ = recentMessagePreview.count
+        let key = ChangesKey(events: eventsRevision, preview: previewRevision,
+                             cached: isShowingCachedTranscript, detail: ChatDetailPreference.shared.level,
+                             open: groupsOpen, toggled: toggledGroups)
+        if key != changesKey {
+            changesCache = ChatTurnChanges.merged(transcriptItems)
+            changesKey = key
+        }
+        return changesCache
+    }
+
     var transcriptItems: [ChatDisplayItem] {
         let detail = ChatDetailPreference.shared.level
         let open = groupsOpen

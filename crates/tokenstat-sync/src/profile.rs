@@ -94,6 +94,14 @@ impl ProfileError {
     /// error banner. The check lives here, next to the strings it matches, so
     /// rewording a message cannot silently turn a sign-in prompt into an error
     /// somewhere else in the tree.
+    pub fn is_unreachable(&self) -> bool {
+        match self {
+            ProfileError::Http(_) => true,
+            ProfileError::Message(m) => m.starts_with("status request failed (5"),
+            _ => false,
+        }
+    }
+
     pub fn is_unauthenticated(&self) -> bool {
         match self {
             ProfileError::Message(m) => m == NOT_LOGGED_IN || m == TOKEN_REVOKED,

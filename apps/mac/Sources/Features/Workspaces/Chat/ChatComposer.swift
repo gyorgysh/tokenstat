@@ -313,7 +313,15 @@ struct ChatComposer: View {
     private func chooseFiles(_ types: [UTType]) {
         importTypes = types
         importOwner = model.currentReference
+        #if os(macOS)
+        Task { @MainActor in
+            await Task.yield()
+            try? await Task.sleep(for: .milliseconds(150))
+            importing = true
+        }
+        #else
         importing = true
+        #endif
     }
 
     private var turnStatus: some View {
@@ -573,8 +581,6 @@ struct ChatAttachmentTile: View {
 }
 
 #if os(macOS)
-/// The attach popover: what kind of thing to add, each with its own picture,
-/// rather than one bare menu item.
 struct ChatAttachChooser: View {
     enum Choice { case images, files, paste }
 

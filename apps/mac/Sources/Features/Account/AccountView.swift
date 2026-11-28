@@ -357,19 +357,21 @@ struct AccountView: View {
                         }
                         .buttonStyle(AccentButtonStyle(small: true))
                     }
-                    if account.isPaidTier {
-                        Button(L10n.text("apple.accountview.plan.see_plans"), .plans) {
-                            openWebsite(account, path: "/pricing")
-                        }
-                        .buttonStyle(SecondaryButtonStyle())
-                    } else {
-                        Button(L10n.text("apple.accountview.plan.see_plans"), .plans) {
-                            openWebsite(account, path: "/pricing")
-                        }
-                        .buttonStyle(AccentButtonStyle(small: true))
-                    }
+                    seePlans(account)
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func seePlans(_ account: Account) -> some View {
+        let button = Button(L10n.text("apple.accountview.plan.see_plans"), .plans) {
+            openWebsite(account, path: "/pricing")
+        }
+        if account.isPaidTier {
+            button.buttonStyle(SecondaryButtonStyle())
+        } else {
+            button.buttonStyle(AccentButtonStyle(small: true))
         }
     }
 
