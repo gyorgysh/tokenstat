@@ -195,7 +195,16 @@ fn probe_all(force: bool) {
                 list("cursor-agent", &["models"], parse_cursor_models)
             })
         });
-        scope.spawn(|| fill("agy", force, || list("agy", &["models"], parse_agy_models)));
+        scope.spawn(|| {
+            fill("agy", force, || {
+                if !tokenstat_sync::antigravity::models_ready(force) {
+                    return None;
+                }
+                let models = list("agy", &["models"], parse_agy_models);
+                tokenstat_sync::antigravity::models_finished(models.is_some());
+                models
+            })
+        });
         scope.spawn(|| fill("codex", force, codex_models));
         scope.spawn(|| fill("muse", force, muse_models));
         scope.spawn(|| {

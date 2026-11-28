@@ -37,10 +37,54 @@ pub fn limits() -> ProviderLimits {
     if ide.has_reading() {
         return ide;
     }
-    if let Some(cli) = cli_usage() {
-        return cli;
+    cli_usage().unwrap_or(ide)
+}
+
+const MODELS_RETRY: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Default)]
+struct ModelsGate {
+    retry_at: Option<std::time::Instant>,
+    activity: Option<std::time::SystemTime>,
+}
+
+fn models_gate() -> std::sync::MutexGuard<'static, ModelsGate> {
+    static GATE: std::sync::OnceLock<std::sync::Mutex<ModelsGate>> = std::sync::OnceLock::new();
+    GATE.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn agy_activity() -> Option<std::time::SystemTime> {
+    let home = directories::BaseDirs::new()?;
+    let conversations = home
+        .home_dir()
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("conversations");
+    fs::metadata(conversations)
+        .and_then(|meta| meta.modified())
+        .ok()
+}
+
+pub fn models_ready(force: bool) -> bool {
+    let gate = models_gate();
+    match gate.retry_at {
+        None => true,
+        Some(_) if force => true,
+        Some(at) if std::time::Instant::now() >= at => true,
+        Some(_) => agy_activity() != gate.activity,
     }
-    ide
+}
+
+pub fn models_finished(ok: bool) {
+    let mut gate = models_gate();
+    if ok {
+        *gate = ModelsGate::default();
+    } else {
+        gate.retry_at = Some(std::time::Instant::now() + MODELS_RETRY);
+        gate.activity = agy_activity();
+    }
 }
 
 fn cli_usage() -> Option<ProviderLimits> {
@@ -151,6 +195,19 @@ fn ingest_ide_cache(store: &mut Store, tz: &jiff::tz::TimeZone) -> anyhow::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_run_waits_until_refresh_or_the_retry_time() {
+        models_finished(true);
+        assert!(models_ready(false));
+        models_finished(false);
+        assert!(!models_ready(false));
+        assert!(models_ready(true));
+        let retry = models_gate().retry_at.expect("waits");
+        assert!(retry <= std::time::Instant::now() + MODELS_RETRY);
+        models_finished(true);
+        assert!(models_ready(false));
+    }
 
     #[test]
     fn bare_summary_body_maps_like_the_ide_envelope() {
