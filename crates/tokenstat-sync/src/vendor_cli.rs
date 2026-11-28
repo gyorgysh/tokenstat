@@ -67,7 +67,8 @@ pub(crate) fn run_with_env(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .env("PATH", search_path(extra));
+        .env("PATH", crate::no_browser::path_var(&search_path(extra)))
+        .envs(crate::no_browser::environment());
     if let Some(home) = directories::BaseDirs::new() {
         command.current_dir(home.home_dir());
     }

@@ -9,19 +9,21 @@ desktop is a review build. Newest first.
 
 ### Added
 
-- On Mac, Account shows your plan and where to manage it: the App Store, Google Play, or tokenstat.ai in your browser.
-- On Mac, the chat inspector lists the pull requests a chat mentions and the files it changed, so you can see both at a glance.
-- On Mac, the attach button opens a chooser for images and videos, files, or what you copied, each with its own picture.
-- Plans show limited-time discounts. On Android, a discounted Google Play offer applies at checkout. On iPhone and iPad, the plan shows the introductory price before you buy.
+- On Mac, Account shows your plan and where to manage it.
+- On Mac, the chat inspector lists the chat's pull requests and the files it changed.
+- On Mac, the attach button lets you pick images and videos, files, or what you copied.
+- Plans show limited-time discounts on Android, iPhone and iPad.
 
 ### Changed
 
-- Dot Waves no longer has floating white dots. Over either dot background, tool steps, reasoning and the working line sit on a strip of the page colour so they stay readable.
+- Dot Waves no longer has floating white dots, and tool steps stay readable over either chat background.
 
 ### Fixed
 
-- On Mac, moving between chats with the arrow keys shows each chat at once instead of a loading screen. The Chats list also prepares the next few chats ahead, across repositories.
-- On Mac, iPhone and iPad, turning a chat background on or off no longer reloads the open chat, and a chat that cannot load while offline keeps showing its last cached messages instead of going blank.
+- tokenstat no longer opens a Google sign-in page in your browser on its own, which could happen right after your computer started.
+- On Mac, moving between chats with the arrow keys shows each chat at once instead of a loading screen.
+- On Mac, iPhone and iPad, turning a chat background on or off no longer reloads the chat.
+- On Mac, iPhone and iPad, a chat that can't load offline keeps showing its saved messages instead of going blank.
 
 ## [1.27.0] - 2026-11-27
 

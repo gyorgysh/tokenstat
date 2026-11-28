@@ -336,7 +336,11 @@ pub(crate) fn run_cli_probe(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .env("PATH", crate::launcher::search_path_var())
+        .env(
+            "PATH",
+            tokenstat_sync::no_browser::path_var(&crate::launcher::search_path_var()),
+        )
+        .envs(tokenstat_sync::no_browser::environment())
         .envs(environment.iter().map(|(key, value)| (key, value)));
     #[cfg(unix)]
     {

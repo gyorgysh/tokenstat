@@ -42,6 +42,7 @@ pub mod host;
 pub mod http;
 pub mod keychain;
 pub mod muse_limits;
+pub mod no_browser;
 pub mod opencode_limits;
 mod power;
 pub mod pricing;
