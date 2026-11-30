@@ -541,6 +541,7 @@ struct ClientPaywallView: View {
                     bill == value ? Theme.accent : Color.clear,
                     in: Capsule()
                 )
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(bill == value ? .isSelected : [])

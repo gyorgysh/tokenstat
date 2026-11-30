@@ -166,7 +166,9 @@ private struct ClientAccountContent: View {
         if model.signedIn, let account = model.account {
             identity(account)
             ClientTeamAccountLink()
-            planCard(account)
+            ClientDealReader(account: account) { deal in
+                planCard(account, deal: deal)
+            }
             RelayUsageCard(usage: account.relayUsage) { await model.load() }
             RelayFallbackSetting(enabled: model.remoteStatus?.relayFallback) {
                 try await model.setRelayFallback($0)
@@ -310,8 +312,44 @@ private struct ClientAccountContent: View {
         .cardSurface()
     }
 
-    private func planCard(_ account: Account) -> some View {
-        return VStack(alignment: .leading, spacing: Theme.Space.s) {
+    @ViewBuilder
+    private func planButton(deal: Int?) -> some View {
+        if deal != nil {
+            Button {
+                showPaywall = true
+            } label: {
+                ActionIcon.plans.label(L10n.text("apple.clientdeal.see"))
+                    .labelStyle(ActionLabelStyle())
+                    .font(ClientType.label.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(Color.white)
+            .background(
+                LinearGradient(colors: [Theme.secondary, Theme.accent], startPoint: .leading, endPoint: .trailing),
+                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+            )
+        } else {
+            Button {
+                showPaywall = true
+            } label: {
+                ActionIcon.plans.label(L10n.text("apple.clientaccountsheet.see_plans.d9898933"))
+                    .labelStyle(ActionLabelStyle())
+                    .font(ClientType.label.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(Theme.accent)
+            .background(Theme.accentSoft, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+    }
+
+    private func planCard(_ account: Account, deal: Int?) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Space.s) {
             HStack(spacing: Theme.Space.s) {
                 if let tier = account.tier, !tier.isEmpty {
                     TierMark(tier: tier, size: 22)
@@ -329,6 +367,9 @@ private struct ClientAccountContent: View {
                     .font(ClientType.body)
                     .foregroundStyle(.secondary)
             }
+            if let deal {
+                ClientDealLine(percent: deal)
+            }
             if account.isAppleBilled {
                 Text(L10n.text("apple.clientaccountsheet.bought_on_the_app_store_see_every_plan_her.44164b98"))
                     .font(ClientType.body)
@@ -341,19 +382,7 @@ private struct ClientAccountContent: View {
                         .font(ClientType.caption)
                         .foregroundStyle(Theme.accent)
                 }
-                Button {
-                    showPaywall = true
-                } label: {
-                    ActionIcon.plans.label(L10n.text("apple.clientaccountsheet.see_plans.d9898933"))
-                        .labelStyle(ActionLabelStyle())
-                        .font(ClientType.label.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                        .contentShape(.rect)
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(Theme.accent)
-                .background(Theme.accentSoft, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                planButton(deal: deal)
             } else if account.isPaddleBilled {
                 Text(L10n.text("apple.clientaccountsheet.you_subscribed_on_the_website_manage_that.e063184d"))
                     .font(ClientType.body)
@@ -369,24 +398,24 @@ private struct ClientAccountContent: View {
                     .font(ClientType.body)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Button {
-                    showPaywall = true
-                } label: {
-                    ActionIcon.plans.label(L10n.text("apple.clientaccountsheet.see_plans.d9898933"))
-                        .labelStyle(ActionLabelStyle())
-                        .font(ClientType.label.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                        .contentShape(.rect)
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(Theme.accent)
-                .background(Theme.accentSoft, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                planButton(deal: deal)
             }
         }
         .padding(Theme.Space.m)
         .frame(maxWidth: .infinity, alignment: .leading)
         .cardSurface()
+        .overlay {
+            if deal != nil {
+                ClientDealBorder()
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if let deal {
+                ClientDealCornerBadge(percent: deal)
+                    .offset(x: -14, y: -12)
+            }
+        }
+        .padding(.top, deal == nil ? 0 : 6)
     }
 
     @ViewBuilder

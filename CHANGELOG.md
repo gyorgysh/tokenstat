@@ -12,7 +12,7 @@ desktop is a review build. Newest first.
 - On Mac, Account shows your plan and where to manage it.
 - On Mac, the chat inspector lists the chat's pull requests and the files it changed.
 - On Mac, the attach button lets you pick images and videos, files, or what you copied.
-- Plans show limited-time discounts on Android, iPhone and iPad, and until December 13 the Cyber Week price on yearly plans, with a reminder for Free and monthly members when they open the app.
+- Plans show limited-time discounts on Android, iPhone and iPad, and until December 13 the Cyber Week price on yearly plans, with a reminder for Free and monthly members when they open the app and in Account.
 
 ### Changed
 
@@ -21,6 +21,7 @@ desktop is a review build. Newest first.
 
 ### Fixed
 
+- On iPhone and iPad, the Yearly and Monthly switch in Plans responds to the first tap.
 - tokenstat no longer opens a Google sign-in page in your browser on its own, which could happen right after your computer started.
 - Your own chats load when you're offline or signed out.
 - On Mac, moving between chats with the arrow keys shows each chat at once instead of a loading screen.

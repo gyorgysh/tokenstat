@@ -182,6 +182,9 @@ import ai.tokenstat.tokenstat.ui.legal.ReviewPrompt
 import ai.tokenstat.tokenstat.billing.dealWanted
 import ai.tokenstat.tokenstat.ui.billing.DealOffer
 import ai.tokenstat.tokenstat.ui.billing.DealOfferSheet
+import ai.tokenstat.tokenstat.ui.billing.DealCornerBadge
+import ai.tokenstat.tokenstat.ui.billing.DealLine
+import ai.tokenstat.tokenstat.ui.billing.dealBorder
 import ai.tokenstat.tokenstat.ui.billing.PaywallSheet
 import ai.tokenstat.tokenstat.ui.billing.dealPercent
 import ai.tokenstat.tokenstat.ui.billing.Plans
@@ -4475,6 +4478,7 @@ private fun AccountDialog(
     val colors = LocalTsColors.current
     val scope = rememberCoroutineScope()
     var paywall by remember { mutableStateOf(false) }
+    val accountBilling by billing.state.collectAsStateWithLifecycle()
     fun open(url: String) {
         runCatching { CustomTabsIntent.Builder().build().launchUrl(context, url.toUri()) }
     }
@@ -4508,7 +4512,14 @@ private fun AccountDialog(
                     if (state.signedIn) {
                         AccountTeamCard(onTeam)
                     }
-                    AccountPlanCard(state = state, onPlans = { paywall = true })
+                    AccountPlanCard(
+                        state = state,
+                        dealPercent = accountBilling.dealPercent?.takeIf {
+                            val serverBilling = state.account?.get("billing") as? JsonObject
+                            dealWanted(state.account?.string("tier"), serverBilling?.string("interval"), serverBilling?.string("provider"))
+                        },
+                        onPlans = { paywall = true },
+                    )
                     RelayUsageCard(state.account, onRefresh = { scope.launch { TsRefresh.run("relay") { model.refresh() } } })
                     RelayFallbackCard(model)
                     AccountLastSyncCard(state)
@@ -5119,85 +5130,91 @@ private fun AccountTeamCard(onTeam: () -> Unit) {
 }
 
 @Composable
-private fun AccountPlanCard(state: ClientState, onPlans: () -> Unit) {
+private fun AccountPlanCard(state: ClientState, dealPercent: Int?, onPlans: () -> Unit) {
     val colors = LocalTsColors.current
     val tier = (state.account?.string("tier") ?: "free").lowercase()
     val billing = state.account?.get("billing") as? JsonObject
     val provider = billing?.string("provider")?.lowercase()
     val paid = tier in listOf("supporter", "patron", "legend")
-    TsCard(Modifier.fillMaxWidth()) {
-        Column(verticalArrangement = Arrangement.spacedBy(Space.s)) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(Space.s),
-            ) {
-                TierMark(tier, markSize = 22)
-                Text(
-                    L10n.text("android.tokenstatapp.plan.fa8ed0bd"),
-                    style = TextStyle(fontSize = 17.sp, fontWeight = FontWeight.SemiBold),
-                    color = colors.textPrimary,
-                )
-            }
-            val period = when {
-                billing?.string("interval") == "month" -> " monthly"
-                paid -> " yearly"
-                else -> ""
-            }
-            val until = billing?.string("periodEnd")?.let { shortDay(it) }?.let { L10n.text("android.tokenstatapp.until_0.f33ca039", "${it}") }.orEmpty()
-            Text(
-                ai.tokenstat.tokenstat.ui.marks.planTitle(tier) + period + until,
-                style = TextStyle(fontSize = 14.sp),
-                color = colors.textSecondary,
-            )
-            val live = billing?.bool("hasLiveSub") == true ||
-                billing?.string("status") in listOf("active", "trialing", "past_due") ||
-                billing?.bool("entitled") == true
-            when {
-                provider == "google_play" && live -> {
+    Box(Modifier.fillMaxWidth().padding(top = if (dealPercent != null) 6.dp else 0.dp)) {
+        TsCard(if (dealPercent != null) Modifier.fillMaxWidth().dealBorder() else Modifier.fillMaxWidth()) {
+            Column(verticalArrangement = Arrangement.spacedBy(Space.s)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(Space.s),
+                ) {
+                    TierMark(tier, markSize = 22)
                     Text(
-                        L10n.text("android.tokenstatapp.bought_on_google_play_see_every_plan_here.23fdf067"),
-                        style = TextStyle(fontSize = 14.sp),
-                        color = colors.textSecondary,
+                        L10n.text("android.tokenstatapp.plan.fa8ed0bd"),
+                        style = TextStyle(fontSize = 17.sp, fontWeight = FontWeight.SemiBold),
+                        color = colors.textPrimary,
                     )
-                    billing.string("scheduledTier")?.ifBlank { null }?.let { next ->
-                        val nextPeriod = if (billing.string("scheduledInterval") == "month") " monthly" else " yearly"
+                }
+                val period = when {
+                    billing?.string("interval") == "month" -> " monthly"
+                    paid -> " yearly"
+                    else -> ""
+                }
+                val until = billing?.string("periodEnd")?.let { shortDay(it) }?.let { L10n.text("android.tokenstatapp.until_0.f33ca039", "${it}") }.orEmpty()
+                Text(
+                    ai.tokenstat.tokenstat.ui.marks.planTitle(tier) + period + until,
+                    style = TextStyle(fontSize = 14.sp),
+                    color = colors.textSecondary,
+                )
+                dealPercent?.let { DealLine(it) }
+                val live = billing?.bool("hasLiveSub") == true ||
+                    billing?.string("status") in listOf("active", "trialing", "past_due") ||
+                    billing?.bool("entitled") == true
+                when {
+                    provider == "google_play" && live -> {
                         Text(
-                            L10n.text("android.tokenstatapp.switches_to_0_1_at_the_next_renewal.ebb7b074", "${next.replaceFirstChar { it.uppercase() }}", "${nextPeriod}"),
-                            style = TextStyle(fontSize = 12.sp),
-                            color = colors.accent,
+                            L10n.text("android.tokenstatapp.bought_on_google_play_see_every_plan_here.23fdf067"),
+                            style = TextStyle(fontSize = 14.sp),
+                            color = colors.textSecondary,
+                        )
+                        billing.string("scheduledTier")?.ifBlank { null }?.let { next ->
+                            val nextPeriod = if (billing.string("scheduledInterval") == "month") " monthly" else " yearly"
+                            Text(
+                                L10n.text("android.tokenstatapp.switches_to_0_1_at_the_next_renewal.ebb7b074", "${next.replaceFirstChar { it.uppercase() }}", "${nextPeriod}"),
+                                style = TextStyle(fontSize = 12.sp),
+                                color = colors.accent,
+                            )
+                        }
+                        TsAccentButton(
+                            label = if (dealPercent != null) L10n.text("android.dealoffer.see") else L10n.text("android.tokenstatapp.see_plans.d9898933"),
+                            icon = ActionIcon.Plans.vector,
+                            onClick = onPlans,
+                            modifier = Modifier.fillMaxWidth(),
                         )
                     }
-                    TsAccentButton(
-                        label = L10n.text("android.tokenstatapp.see_plans.d9898933"),
-                        icon = ActionIcon.Plans.vector,
-                        onClick = onPlans,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-                provider == "paddle" && live -> Text(
-                    L10n.text("android.tokenstatapp.you_subscribed_on_the_website_manage_that.e063184d"),
-                    style = TextStyle(fontSize = 14.sp),
-                    color = colors.textSecondary,
-                )
-                paid -> Text(
-                    L10n.text("android.tokenstatapp.this_plan_is_not_a_google_play_purchase_ma.2e86d879"),
-                    style = TextStyle(fontSize = 14.sp),
-                    color = colors.textSecondary,
-                )
-                else -> {
-                    Text(
-                        L10n.text("android.tokenstatapp.the_app_stays_free_a_yearly_plan_unlocks_m.1b526c33"),
+                    provider == "paddle" && live -> Text(
+                        L10n.text("android.tokenstatapp.you_subscribed_on_the_website_manage_that.e063184d"),
                         style = TextStyle(fontSize = 14.sp),
                         color = colors.textSecondary,
                     )
-                    TsAccentButton(
-                        label = L10n.text("android.tokenstatapp.see_plans.d9898933"),
-                        icon = ActionIcon.Plans.vector,
-                        onClick = onPlans,
-                        modifier = Modifier.fillMaxWidth(),
+                    paid -> Text(
+                        L10n.text("android.tokenstatapp.this_plan_is_not_a_google_play_purchase_ma.2e86d879"),
+                        style = TextStyle(fontSize = 14.sp),
+                        color = colors.textSecondary,
                     )
+                    else -> {
+                        Text(
+                            L10n.text("android.tokenstatapp.the_app_stays_free_a_yearly_plan_unlocks_m.1b526c33"),
+                            style = TextStyle(fontSize = 14.sp),
+                            color = colors.textSecondary,
+                        )
+                        TsAccentButton(
+                            label = if (dealPercent != null) L10n.text("android.dealoffer.see") else L10n.text("android.tokenstatapp.see_plans.d9898933"),
+                            icon = ActionIcon.Plans.vector,
+                            onClick = onPlans,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                 }
             }
+        }
+        dealPercent?.let {
+            DealCornerBadge(it, Modifier.align(Alignment.TopEnd).offset(x = (-14).dp, y = (-12).dp))
         }
     }
 }

@@ -2772,5 +2772,8 @@
   "android.dealoffer.badge": "{0}% off",
   "android.dealoffer.first_year": "first year",
   "android.dealoffer.then": "Then {0} a year.",
-  "android.dealoffer.renewal_terms": "{0} for the first year, then {1} a year. Renews automatically until cancelled. Payment is charged through Google Play. Cancel in Play subscriptions before the current period ends to avoid the next charge."
+  "android.dealoffer.renewal_terms": "{0} for the first year, then {1} a year. Renews automatically until cancelled. Payment is charged through Google Play. Cancel in Play subscriptions before the current period ends to avoid the next charge.",
+  "android.dealoffer.burst_percent": "{0}%",
+  "android.dealoffer.burst_off": "OFF",
+  "android.dealoffer.corner_badge": "CYBER WEEK · {0}% OFF"
 }
