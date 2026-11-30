@@ -61,13 +61,16 @@ const val DEAL_END_MILLIS = 1_797_206_340_000L
 
 fun dealLive(nowMillis: Long = System.currentTimeMillis()): Boolean = nowMillis < DEAL_END_MILLIS
 
-data class PricedPhase(val priceMicros: Long, val billingPeriod: String, val cycles: Int)
+const val RECURRENCE_NON_RECURRING = 3
+
+data class PricedPhase(val priceMicros: Long, val billingPeriod: String, val cycles: Int, val recurrenceMode: Int = 0)
 
 fun firstPeriodDiscount(phases: List<PricedPhase>): Int? {
     if (phases.size < 2) return null
     val first = phases.first()
     val regular = phases.last()
-    if (first.cycles != 1 || first.priceMicros <= 0 || regular.priceMicros <= 0) return null
+    val once = first.cycles == 1 || (first.cycles == 0 && first.recurrenceMode == RECURRENCE_NON_RECURRING)
+    if (!once || first.priceMicros <= 0 || regular.priceMicros <= 0) return null
     if (!first.billingPeriod.equals(regular.billingPeriod, ignoreCase = true)) return null
     if (first.priceMicros >= regular.priceMicros) return null
     return Math.round((regular.priceMicros - first.priceMicros) * 100.0 / regular.priceMicros).toInt()

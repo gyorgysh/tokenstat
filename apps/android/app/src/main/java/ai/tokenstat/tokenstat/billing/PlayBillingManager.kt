@@ -124,7 +124,7 @@ class PlayBillingManager(context: Context) : PurchasesUpdatedListener, BillingCl
                             phases.first().formattedPrice,
                             introCaption(phases.map { PhaseView(it.formattedPrice, it.billingPeriod, it.billingCycleCount) }),
                             phase.billingPeriod,
-                            firstPeriodDiscount(phases.map { PricedPhase(it.priceAmountMicros, it.billingPeriod, it.billingCycleCount) }),
+                            firstPeriodDiscount(phases.map { PricedPhase(it.priceAmountMicros, it.billingPeriod, it.billingCycleCount, it.recurrenceMode) }),
                         )
                     }
             }

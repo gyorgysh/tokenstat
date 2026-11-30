@@ -118,6 +118,13 @@ class BillingPhasesTest {
     }
 
     @Test
+    fun singlePaymentFirstYearCountsAsDiscount() {
+        val single = listOf(PricedPhase(48_000_000, "P1Y", 0, RECURRENCE_NON_RECURRING), PricedPhase(96_000_000, "P1Y", 0, 1))
+        assertEquals(50, firstPeriodDiscount(single))
+        assertNull(firstPeriodDiscount(listOf(PricedPhase(48_000_000, "P1Y", 0, 1), PricedPhase(96_000_000, "P1Y", 0, 1))))
+    }
+
+    @Test
     fun dealIsForFreeAndMonthlyOnly() {
         assertEquals(true, dealWanted(null, null, null))
         assertEquals(true, dealWanted("free", null, null))
