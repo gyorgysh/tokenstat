@@ -56,3 +56,25 @@ fun <T> bestOffer(group: List<T>, trialUsed: Boolean, view: (T) -> OfferView): T
         .minByOrNull { view(it).firstPriceMicros }
         ?: base
 }
+
+const val DEAL_END_MILLIS = 1_797_206_340_000L
+
+fun dealLive(nowMillis: Long = System.currentTimeMillis()): Boolean = nowMillis < DEAL_END_MILLIS
+
+data class PricedPhase(val priceMicros: Long, val billingPeriod: String, val cycles: Int)
+
+fun firstPeriodDiscount(phases: List<PricedPhase>): Int? {
+    if (phases.size < 2) return null
+    val first = phases.first()
+    val regular = phases.last()
+    if (first.cycles != 1 || first.priceMicros <= 0 || regular.priceMicros <= 0) return null
+    if (!first.billingPeriod.equals(regular.billingPeriod, ignoreCase = true)) return null
+    if (first.priceMicros >= regular.priceMicros) return null
+    return Math.round((regular.priceMicros - first.priceMicros) * 100.0 / regular.priceMicros).toInt()
+}
+
+fun dealWanted(tier: String?, interval: String?, provider: String?): Boolean {
+    val paid = tier?.lowercase() in listOf("supporter", "patron", "legend")
+    if (!paid) return true
+    return interval == "month" && (provider == null || provider == "google_play")
+}

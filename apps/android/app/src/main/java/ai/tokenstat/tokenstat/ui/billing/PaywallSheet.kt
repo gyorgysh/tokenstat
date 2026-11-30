@@ -38,6 +38,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import ai.tokenstat.tokenstat.billing.PlayBillingManager
+import ai.tokenstat.tokenstat.billing.dealWanted
 import ai.tokenstat.tokenstat.billing.humanizeBillingPeriod
 import ai.tokenstat.tokenstat.ui.components.SectionTitle
 import ai.tokenstat.tokenstat.ui.components.SegmentedCapsulePicker
@@ -153,6 +154,7 @@ fun PaywallSheet(
                 L10n.text("android.paywallsheet.the_app_stays_free_a_plan_unlocks_more_dev.6c61f921"),
                 color = colors.textSecondary,
             )
+            billingState.dealPercent?.takeIf { dealWanted(currentTier, currentInterval, null) }?.let { DealStrip(it) }
             SegmentedCapsulePicker(
                 options = listOf(
                     Triple(false, L10n.text("android.paywallsheet.yearly.6e69b59e"), null as ImageVector?),
@@ -178,12 +180,15 @@ fun PaywallSheet(
                     billingState.hasPlaySubscription
                 val readsCurrent = isCurrent ||
                     (sameTier && currentInterval != null && !isCurrent && !billingState.hasPlaySubscription)
-                TsCard {
+                val deal = product?.dealPercent?.takeIf { !readsCurrent }
+                TsCard(modifier = if (deal != null) Modifier.dealBorder() else Modifier) {
                     Column(verticalArrangement = Arrangement.spacedBy(Space.xs)) {
                         Row(horizontalArrangement = Arrangement.spacedBy(Space.s), verticalAlignment = Alignment.CenterVertically) {
                             TierMark(pitch.tier, markSize = 22)
                             Text(pitch.title, style = TextStyle(fontSize = 18.sp, fontWeight = FontWeight.SemiBold), color = colors.textPrimary, modifier = Modifier.weight(1f))
-                            Text(
+                            if (product != null && deal != null) {
+                                DealBadge(deal)
+                            } else Text(
                                 when {
                                     product != null -> product.price + if (monthly) L10n.text("android.paywallsheet.month.38428048") else L10n.text("android.paywallsheet.year.af0dde2c")
                                     billingState.products.isEmpty() -> L10n.text("android.paywallsheet.loading_price.50992858")
@@ -196,6 +201,9 @@ fun PaywallSheet(
                         if (readsCurrent) {
                             Text(L10n.text("android.paywallsheet.your_current_plan.2653f9e7"), style = TextStyle(fontSize = 13.sp), color = colors.accent)
                         }
+                        if (product != null && deal != null) {
+                            DealPrice(product.firstPrice, product.price)
+                        }
                         Text(pitch.summary, color = colors.textSecondary)
                         pitch.feats.forEach { feat ->
                             Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
@@ -204,13 +212,17 @@ fun PaywallSheet(
                             }
                         }
                         Text(pitch.relayCaption, style = TextStyle(fontSize = 12.sp), color = colors.textSecondary)
-                        product?.introCaption?.let {
+                        product?.introCaption?.takeIf { deal == null }?.let {
                             Text(it, style = TextStyle(fontSize = 12.sp), color = colors.accent)
                         }
                         if (product != null && !readsCurrent) {
                             Text(
-                                L10n.text("android.paywallsheet.renewal_terms", product.price,
-                                    humanizeBillingPeriod(product.billingPeriod)),
+                                if (deal != null) {
+                                    L10n.text("android.dealoffer.renewal_terms", product.firstPrice, product.price)
+                                } else {
+                                    L10n.text("android.paywallsheet.renewal_terms", product.price,
+                                        humanizeBillingPeriod(product.billingPeriod))
+                                },
                                 style = TextStyle(fontSize = 13.sp),
                                 color = colors.textPrimary,
                             )

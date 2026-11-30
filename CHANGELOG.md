@@ -5,6 +5,12 @@ and MCP server. They develop together under one version number. A stable
 release carries every CLI target and the macOS desktop app. The Windows
 desktop is a review build. Newest first.
 
+## [1.28.1]
+
+### Added
+
+- Until December 13, Android, iPhone and iPad show the Cyber Week price on yearly plans and remind Free and monthly members when they open the app.
+
 ## [1.28.0] - 2026-11-29
 
 ### Added

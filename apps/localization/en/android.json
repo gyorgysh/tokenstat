@@ -2760,5 +2760,17 @@
   "android.review.feedback": "Send feedback",
   "android.review.close": "Close",
   "android.review.never": "Don’t ask me again",
-  "android.review.stopped": "tokenstat won’t ask for a rating on its own. You can always find this in Legal."
+  "android.review.stopped": "tokenstat won’t ask for a rating on its own. You can always find this in Legal.",
+  "android.dealoffer.tag": "CYBER WEEK",
+  "android.dealoffer.headline": "{0}% off your first year",
+  "android.dealoffer.ends": "Ends {0}.",
+  "android.dealoffer.strip_body": "Every yearly plan. The price is applied when you subscribe.",
+  "android.dealoffer.sheet_body": "Switch to a yearly plan this week and pay less for your first year. The price is applied when you subscribe.",
+  "android.dealoffer.see": "See the deal",
+  "android.dealoffer.not_now": "Not now",
+  "android.dealoffer.was": "Was {0}",
+  "android.dealoffer.badge": "{0}% off",
+  "android.dealoffer.first_year": "first year",
+  "android.dealoffer.then": "Then {0} a year.",
+  "android.dealoffer.renewal_terms": "{0} for the first year, then {1} a year. Renews automatically until cancelled. Payment is charged through Google Play. Cancel in Play subscriptions before the current period ends to avoid the next charge."
 }

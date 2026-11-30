@@ -6038,5 +6038,17 @@
   "apple.accountview.plan.manage_app_store": "Manage on the App Store",
   "apple.accountview.plan.manage_google_play": "Manage on Google Play",
   "apple.accountview.plan.manage_website": "Manage on website",
-  "apple.accountview.plan.see_plans": "See plans"
+  "apple.accountview.plan.see_plans": "See plans",
+  "apple.clientdeal.tag": "CYBER WEEK",
+  "apple.clientdeal.headline": "{0}% off your first year",
+  "apple.clientdeal.ends": "Ends {0}.",
+  "apple.clientdeal.strip_body": "Every yearly plan. The price is applied when you subscribe.",
+  "apple.clientdeal.sheet_body": "Switch to a yearly plan this week and pay less for your first year. The price is applied when you subscribe.",
+  "apple.clientdeal.see": "See the deal",
+  "apple.clientdeal.not_now": "Not now",
+  "apple.clientdeal.was": "Was {0}",
+  "apple.clientdeal.badge": "{0}% off",
+  "apple.clientdeal.first_year": "first year",
+  "apple.clientdeal.then": "Then {0} a year.",
+  "apple.clientdeal.renewal_price": "{0} for the first year, then {1}"
 }

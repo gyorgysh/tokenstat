@@ -179,7 +179,11 @@ import ai.tokenstat.tokenstat.ui.legal.LicensesSheet
 import ai.tokenstat.tokenstat.ui.legal.RateCard
 import ai.tokenstat.tokenstat.ui.legal.RateSheet
 import ai.tokenstat.tokenstat.ui.legal.ReviewPrompt
+import ai.tokenstat.tokenstat.billing.dealWanted
+import ai.tokenstat.tokenstat.ui.billing.DealOffer
+import ai.tokenstat.tokenstat.ui.billing.DealOfferSheet
 import ai.tokenstat.tokenstat.ui.billing.PaywallSheet
+import ai.tokenstat.tokenstat.ui.billing.dealPercent
 import ai.tokenstat.tokenstat.ui.billing.Plans
 import ai.tokenstat.tokenstat.ui.browser.PortBrowserScreen
 import ai.tokenstat.tokenstat.ui.browser.BrowserOpenRequest
@@ -1127,6 +1131,27 @@ private fun SignedInApp(model: AppViewModel, state: ClientState) {
                     else -> null
                 }
             },
+        )
+    }
+    val dealBilling by billing.state.collectAsStateWithLifecycle()
+    val dealPercent = dealBilling.dealPercent?.takeIf {
+        val serverBilling = state.account?.get("billing") as? JsonObject
+        dealWanted(state.account?.string("tier"), serverBilling?.string("interval"), serverBilling?.string("provider"))
+    }
+    var dealOfferOpen by rememberSaveable { mutableStateOf(false) }
+    val dealOfferDue = homeQuiet && !handleOfferOpen && !handleOfferDue && !dealOfferOpen &&
+        dealPercent != null && !planSheetOpen && DealOffer.isDue(context)
+    LaunchedEffect(dealOfferDue) {
+        if (!dealOfferDue) return@LaunchedEffect
+        delay(1_500)
+        DealOffer.markOffered(context)
+        dealOfferOpen = true
+    }
+    if (dealOfferOpen && dealPercent != null) {
+        DealOfferSheet(
+            percent = dealPercent,
+            onSee = { dealOfferOpen = false; Plans.open() },
+            onClose = { dealOfferOpen = false },
         )
     }
     if (wizardOpen) {

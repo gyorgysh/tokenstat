@@ -30,7 +30,10 @@ data class PlanProduct(
     val firstPrice: String = price,
     val introCaption: String? = null,
     val billingPeriod: String,
-)
+    val discountPercent: Int? = null,
+) {
+    val dealPercent: Int? get() = discountPercent?.takeIf { interval == PlayBillingManager.INTERVAL_YEAR && dealLive() }
+}
 data class BillingState(
     val loading: Boolean = true,
     val products: List<PlanProduct> = emptyList(),
@@ -121,6 +124,7 @@ class PlayBillingManager(context: Context) : PurchasesUpdatedListener, BillingCl
                             phases.first().formattedPrice,
                             introCaption(phases.map { PhaseView(it.formattedPrice, it.billingPeriod, it.billingCycleCount) }),
                             phase.billingPeriod,
+                            firstPeriodDiscount(phases.map { PricedPhase(it.priceAmountMicros, it.billingPeriod, it.billingCycleCount) }),
                         )
                     }
             }

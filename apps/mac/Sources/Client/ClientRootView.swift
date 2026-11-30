@@ -74,10 +74,11 @@ struct ClientRootView: View {
     @AppStorage("client.hasOnboarded") private var hasOnboarded = false
     @State private var showingSetupTour = false
     @State private var showingHandleOffer = false
+    @State private var showingDealOffer = false
 
     private var canOfferHandle: Bool {
         scenePhase == .active && account.signedIn && navigation.destination == .home
-            && !showingSetupTour && !showAccount && !store.showPaywall
+            && !showingSetupTour && !showingDealOffer && !showAccount && !store.showPaywall
             && !navigation.showWorkSearch && navigation.presentedChat == nil
             && !navigation.showingNewChat
             && navigation.presentedTaskBoard == nil && savedAccess.reader == nil
@@ -85,8 +86,16 @@ struct ClientRootView: View {
 
     private var canRequestReview: Bool {
         scenePhase == .active && account.signedIn && navigation.destination == .home
+            && !showingSetupTour && !showingHandleOffer && !showingDealOffer && !showAccount && !store.showPaywall
+            && !navigation.showWorkSearch && navigation.presentedChat == nil
+            && navigation.presentedTaskBoard == nil && savedAccess.reader == nil
+    }
+
+    private var canOfferDeal: Bool {
+        scenePhase == .active && account.signedIn && navigation.destination == .home
             && !showingSetupTour && !showingHandleOffer && !showAccount && !store.showPaywall
             && !navigation.showWorkSearch && navigation.presentedChat == nil
+            && !navigation.showingNewChat
             && navigation.presentedTaskBoard == nil && savedAccess.reader == nil
     }
 
@@ -424,6 +433,7 @@ struct ClientRootView: View {
                   SetupTourPreferences.shouldShow(signedIn: account.signedIn), !showAccount else { return }
             showingSetupTour = true
         }
+        .modifier(ClientDealOffer(store: store, account: account.account, ready: canOfferDeal, showing: $showingDealOffer))
         .modifier(HandleOffer(model: account, ready: canOfferHandle, showing: $showingHandleOffer))
         .task(id: canRequestReview) {
             guard canRequestReview else { return }

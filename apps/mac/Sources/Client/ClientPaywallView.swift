@@ -120,6 +120,9 @@ struct ClientPaywallView: View {
                 .font(ClientType.body)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+            if let percent = store.dealPercent(), signed.map(store.dealWanted(by:)) ?? true {
+                ClientDealStrip(percent: percent)
+            }
             intervalSwitch
             if bill == .year {
                 Text(L10n.text("apple.clientpaywallview.two_months_free_versus_monthly.4c985981"))
@@ -150,6 +153,7 @@ struct ClientPaywallView: View {
         let busy = store.purchasingProductID == item.rawValue
         let isCurrent = current == item
         let isQueued = queued == item && current != item
+        let deal = product.flatMap { isCurrent ? nil : store.dealOffer(for: $0) }
 
         return VStack(alignment: .leading, spacing: Theme.Space.s) {
             HStack(alignment: .center, spacing: Theme.Space.s) {
@@ -168,7 +172,9 @@ struct ClientPaywallView: View {
                     }
                 }
                 Spacer(minLength: 0)
-                if let product {
+                if let deal, let product {
+                    ClientDealBadge(percent: ClientDeal.percent(offer: deal.price, list: product.price) ?? 0)
+                } else if let product {
                     Text(product.displayPrice + (item.interval == .month ? L10n.text("apple.clientpaywallview.month.38428048") : L10n.text("apple.clientpaywallview.year.af0dde2c")))
                         .font(ClientType.label.weight(.semibold))
                         .foregroundStyle(.secondary)
@@ -177,6 +183,9 @@ struct ClientPaywallView: View {
                         .font(ClientType.caption)
                         .foregroundStyle(.tertiary)
                 }
+            }
+            if let deal, let product {
+                ClientDealPrice(price: deal.displayPrice, list: product.displayPrice)
             }
             Text(item.summary)
                 .font(ClientType.body)
@@ -211,17 +220,18 @@ struct ClientPaywallView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if let product, !isCurrent, let intro = store.introCaptions[product.id] {
+            if let product, !isCurrent, deal == nil, let intro = store.introCaptions[product.id] {
                 Text(intro)
                     .font(ClientType.caption)
                     .foregroundStyle(Theme.accent)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if let product, !isCurrent {
+                let regular = product.displayPrice + (item.interval == .month
+                    ? L10n.text("apple.clientpaywallview.month.38428048")
+                    : L10n.text("apple.clientpaywallview.year.af0dde2c"))
                 Text(L10n.text("apple.clientpaywallview.renewal_terms",
-                               product.displayPrice + (item.interval == .month
-                                   ? L10n.text("apple.clientpaywallview.month.38428048")
-                                   : L10n.text("apple.clientpaywallview.year.af0dde2c"))))
+                               deal.map { L10n.text("apple.clientdeal.renewal_price", $0.displayPrice, regular) } ?? regular))
                     .font(ClientType.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -242,6 +252,8 @@ struct ClientPaywallView: View {
             if isCurrent {
                 RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
                     .strokeBorder(Theme.accent.opacity(0.45), lineWidth: 1)
+            } else if deal != nil {
+                ClientDealBorder()
             }
         }
     }

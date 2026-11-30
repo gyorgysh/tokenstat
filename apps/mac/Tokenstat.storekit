@@ -35,7 +35,13 @@
           "familyShareable" : false,
           "groupNumber" : 3,
           "internalID" : "A1000001",
-          "introductoryOffer" : null,
+          "introductoryOffer" : {
+            "displayPrice" : "10.00",
+            "internalID" : "CY26A001",
+            "numberOfPeriods" : 1,
+            "paymentMode" : "payUpFront",
+            "subscriptionPeriod" : "P1Y"
+          },
           "localizations" : [
             {
               "description" : "Yearly Supporter plan. More relay traffic, a year of history and four devices.",
@@ -60,7 +66,13 @@
           "familyShareable" : false,
           "groupNumber" : 2,
           "internalID" : "A1000002",
-          "introductoryOffer" : null,
+          "introductoryOffer" : {
+            "displayPrice" : "24.00",
+            "internalID" : "CY26A002",
+            "numberOfPeriods" : 1,
+            "paymentMode" : "payUpFront",
+            "subscriptionPeriod" : "P1Y"
+          },
           "localizations" : [
             {
               "description" : "Yearly Patron plan. Full history, more devices and more relay traffic.",
@@ -85,7 +97,13 @@
           "familyShareable" : false,
           "groupNumber" : 1,
           "internalID" : "A1000003",
-          "introductoryOffer" : null,
+          "introductoryOffer" : {
+            "displayPrice" : "48.00",
+            "internalID" : "CY26A003",
+            "numberOfPeriods" : 1,
+            "paymentMode" : "payUpFront",
+            "subscriptionPeriod" : "P1Y"
+          },
           "localizations" : [
             {
               "description" : "Yearly Legend plan. Remote screen viewing and control, ten devices, faster sync, and the read API.",

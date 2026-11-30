@@ -153,6 +153,18 @@ enum ClientStoreProduct: String, CaseIterable, Identifiable {
     }
 }
 
+enum ClientDeal {
+    static let end = Date(timeIntervalSince1970: 1_797_206_340)
+
+    static func isLive(at now: Date = .now) -> Bool { now < end }
+
+    static func percent(offer: Decimal, list: Decimal) -> Int? {
+        guard list > 0, offer < list else { return nil }
+        let off = NSDecimalNumber(decimal: (list - offer) / list).doubleValue
+        return Int((off * 100).rounded())
+    }
+}
+
 /// What the App Store will do when somebody moves between two plans in the
 /// group. The rules are Apple's: a move up a level happens at once and refunds
 /// the unused time, a move down waits for the renewal date, and a move within
@@ -173,6 +185,7 @@ enum ClientPlanChange {
 final class ClientStore {
     var products: [Product] = []
     var introCaptions: [String: String] = [:]
+    var dealOffers: [String: Product.SubscriptionOffer] = [:]
     var isLoading = false
     var purchasingProductID: String?
     var isRestoring = false
@@ -281,10 +294,15 @@ final class ClientStore {
 
     func refreshIntroCaptions() async {
         var captions: [String: String] = [:]
+        var deals: [String: Product.SubscriptionOffer] = [:]
         for product in products {
             guard let subscription = product.subscription,
                   let offer = subscription.introductoryOffer,
                   await subscription.isEligibleForIntroOffer else { continue }
+            if offer.paymentMode != .freeTrial, offer.periodCount == 1,
+               offer.period == subscription.subscriptionPeriod, offer.price < product.price {
+                deals[product.id] = offer
+            }
             let span = Self.spanText(offer.period, count: offer.periodCount)
             switch offer.paymentMode {
             case .freeTrial:
@@ -296,6 +314,24 @@ final class ClientStore {
             }
         }
         introCaptions = captions
+        dealOffers = deals
+    }
+
+    func dealOffer(for product: Product, at now: Date = .now) -> Product.SubscriptionOffer? {
+        guard ClientDeal.isLive(at: now) else { return nil }
+        return dealOffers[product.id]
+    }
+
+    func dealPercent(at now: Date = .now) -> Int? {
+        products.compactMap { product in
+            dealOffer(for: product, at: now).flatMap { ClientDeal.percent(offer: $0.price, list: product.price) }
+        }.max()
+    }
+
+    func dealWanted(by account: Account) -> Bool {
+        guard !account.isWebManagedPlan else { return false }
+        if let current = currentProduct(from: account) { return current.interval == .month }
+        return !account.isPaidTier
     }
 
     private static func perUnitText(_ unit: Product.SubscriptionPeriod.Unit) -> String {
