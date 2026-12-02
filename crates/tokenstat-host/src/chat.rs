@@ -11874,6 +11874,59 @@ mod tests {
     }
 
     #[test]
+    fn a_closing_fence_glued_to_the_next_plan_across_deltas_splits_between_blocks() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::at(root.path().join("chat"));
+        conversation_for_receipts(&store, "chat-test");
+        let mut parser = crate::transcript::Parser::new("codex");
+        let mut text = String::new();
+        let mut questions = crate::chat_question::Scanner::default();
+        let mut plans = crate::chat_plan::Scanner::default();
+        let deltas = [
+            "Reading.\n\n",
+            "```tokenstat-plan\n{\"steps\":[{\"step\":\"Read\",\"status\":\"in_progress\"}]}\n```",
+            "```tokenstat-plan\n",
+            "{\"steps\":[{\"step\":\"Read\",\"status\":\"completed\"}]}\n```",
+            "**Start here.**\n",
+        ];
+        for delta in deltas {
+            store.record_stream_events(
+                "chat-test",
+                "codex",
+                0,
+                None,
+                vec![Event::Text {
+                    delta: delta.into(),
+                }],
+                &mut parser,
+                &mut text,
+                &mut questions,
+                &mut plans,
+            );
+        }
+        let (rows, _) = store.events("chat-test", 0).unwrap();
+        let mut chunks: Vec<String> = Vec::new();
+        let mut current = String::new();
+        for row in &rows {
+            match row["event"]["kind"].as_str() {
+                Some("text") => current.push_str(row["event"]["delta"].as_str().unwrap()),
+                Some("plan") => chunks.push(std::mem::take(&mut current)),
+                _ => {}
+            }
+        }
+        chunks.push(current);
+        assert_eq!(chunks.len(), 3, "{chunks:?}");
+        for chunk in &chunks {
+            let opens = chunk.matches("```tokenstat-plan").count();
+            assert!(opens <= 1, "{chunk:?}");
+            if opens == 1 {
+                let block = &chunk[chunk.find("```tokenstat-plan").unwrap()..];
+                assert!(block[3..].contains("```"), "unclosed block {chunk:?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_plan_after_prose_on_one_line_splits_the_reply() {
         let root = tempfile::tempdir().unwrap();
         let store = Store::at(root.path().join("chat"));

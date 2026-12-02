@@ -41,6 +41,23 @@ final class TranscriptProbe {
 
     func noteViewportReset() { viewportResets += 1 }
 
+    private var clickAt: TimeInterval = 0
+    private var clickTurns: [String] = []
+
+    func noteClick() {
+        flushClick()
+        clickAt = ProcessInfo.processInfo.systemUptime
+    }
+
+    private func flushClick() {
+        guard clickAt > 0 else { return }
+        if recording, recordedOpens.count < 200 {
+            recordedOpens.append(["milliseconds": 0, "preview": false, "phase": "click " + clickTurns.joined(separator: " ")])
+        }
+        clickAt = 0
+        clickTurns.removeAll()
+    }
+
     private var cpuStarted = 0.0
 
     private static func threadCPUMilliseconds() -> Double {
@@ -97,6 +114,7 @@ final class TranscriptProbe {
 
     func finishRecording() {
         guard recording else { return }
+        flushClick()
         let stopped = ProcessInfo.processInfo.systemUptime
         if recording, turnStart > 0, recordedTurns.count < 60_000 {
             recordedTurns.append(max(0, stopped - max(turnStart, recordingStarted)) * 1000)
@@ -175,6 +193,11 @@ final class TranscriptProbe {
         let spent = ended - turnStart
         if recording, recordedTurns.count < 60_000 {
             recordedTurns.append(max(0, ended - max(turnStart, recordingStarted)) * 1000)
+        }
+        if clickAt > 0 {
+            let since = (ended - clickAt) * 1000
+            if since > 1500 { flushClick() }
+            else if spent * 1000 >= 4 { clickTurns.append(String(format: "%.0f@%.0f", spent * 1000, since)) }
         }
         turnStart = 0
         guard spent >= Self.slowTurn, recording || Self.slowTurn >= 0.25 else { return }

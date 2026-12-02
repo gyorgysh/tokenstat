@@ -12,7 +12,7 @@
 ///
 /// The host also caps page bytes, and older hosts cap record counts lower.
 enum ChatPaging {
-    static let openPageEvents = 3000
+    static let openPageEvents = 600
     #if os(iOS)
     static let pageEvents = hostHistoryPageEventsMax / 2
     #else

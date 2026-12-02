@@ -1052,6 +1052,25 @@ final class ChatModel {
         #endif
     }
 
+    func warmSidebarChats(_ entries: [(conversation: ChatConversation, folder: String)]) async {
+        #if os(macOS)
+        do { try await Task.sleep(for: .milliseconds(1200)) } catch { return }
+        var perFolder: [String: Int] = [:]
+        var taken = 0
+        for entry in entries {
+            guard !Task.isCancelled, taken < ChatRecentMessages<ChatDisplayItem>.conversationLimit - 12 else { return }
+            let count = perFolder[entry.folder, default: 0]
+            guard count < ChatRecentMessages<ChatDisplayItem>.perFolderLimit else { continue }
+            perFolder[entry.folder] = count + 1
+            taken += 1
+            while openingConversation || previewReads.count >= 2 {
+                do { try await Task.sleep(for: .milliseconds(60)) } catch { return }
+            }
+            await warmConversationPreview(entry.conversation, in: entry.folder)
+        }
+        #endif
+    }
+
     private func warmRecentChats() {
         #if os(macOS)
         guard !pagingUnavailable, let folderID,
@@ -1493,7 +1512,7 @@ final class ChatModel {
             }
             chatListCache = [:]
             sidebarListErrors = [:]
-            backends = []
+            if !backends.isEmpty { backends = [] }
             personas = []
             defaultPersonaID = nil
             backendRefreshError = nil
@@ -1517,7 +1536,7 @@ final class ChatModel {
             defaultPersonaID = nil
             if self.peer != route.peer {
                 pagingUnavailable = false
-                backends = []
+                if !backends.isEmpty { backends = [] }
                 backendRefreshError = nil
             }
             if let selected, let old = folderID {
@@ -1548,7 +1567,7 @@ final class ChatModel {
                 responseAttachmentData = [:]
         responseAttachmentFiles = [:]
                 attemptedResponseAttachments = []
-                loadingResponseAttachments = []
+                if !loadingResponseAttachments.isEmpty { loadingResponseAttachments = [] }
                 responseAttachmentErrors = [:]
                 forgetWindow()
                 loadQueue(for: selected?.id)
@@ -1671,7 +1690,7 @@ final class ChatModel {
             let loaded = try await Bridge.chatBackends(peer: peer)
             guard !Task.isCancelled, generation == loadGeneration,
                   scope == WorkSessionContext.shared.scope else { return }
-            backends = loaded
+            if backends != loaded { backends = loaded }
             backendRefreshError = nil
         } catch {
             guard !Task.isCancelled, generation == loadGeneration,
@@ -1753,7 +1772,7 @@ final class ChatModel {
         responseAttachmentData = [:]
         responseAttachmentFiles = [:]
         attemptedResponseAttachments = []
-        loadingResponseAttachments = []
+        if !loadingResponseAttachments.isEmpty { loadingResponseAttachments = [] }
         responseAttachmentErrors = [:]
         approvals = []
         approvalsLoaded = false
@@ -1941,7 +1960,7 @@ final class ChatModel {
             if backends.isEmpty {
                 let loaded = try await Bridge.chatBackends(peer: targetPeer)
                 guard !Task.isCancelled, context == loadGeneration, scope == WorkSessionContext.shared.scope else { return nil }
-                backends = loaded
+                if backends != loaded { backends = loaded }
             }
             let saved = lastLaunchChoice
             let available = backends.filter { $0.installed != false && $0.id != "sh" }
@@ -2016,7 +2035,7 @@ final class ChatModel {
         let context = loadGeneration
         guard let loaded = try? await Bridge.chatBackends(peer: peer) else { return }
         guard context == loadGeneration else { return }
-        backends = loaded
+        if backends != loaded { backends = loaded }
     }
 
     func reloadBackends(refreshModels: Bool = true) async {
@@ -2024,7 +2043,7 @@ final class ChatModel {
         do {
             let loaded = try await Bridge.chatBackends(peer: peer, refresh: refreshModels)
             guard context == loadGeneration else { return }
-            backends = loaded
+            if backends != loaded { backends = loaded }
             backendRefreshError = nil
         } catch {
             guard context == loadGeneration else { return }
@@ -4343,7 +4362,7 @@ final class ChatModel {
         responseAttachmentData = [:]
         responseAttachmentFiles = [:]
         attachmentPreviews = [:]
-        loadingResponseAttachments = []
+        if !loadingResponseAttachments.isEmpty { loadingResponseAttachments = [] }
         responseAttachmentErrors = [:]
         attemptedResponseAttachments.formUnion(events.compactMap { timeline in
             guard timeline.event?.kind == "attachment" else { return nil }

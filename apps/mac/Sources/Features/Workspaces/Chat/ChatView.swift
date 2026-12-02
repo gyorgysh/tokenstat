@@ -184,6 +184,7 @@ struct ChatView: View {
     @State private var settleTaskID = UUID()
     @State private var settledPresentation: ChatPresentationIdentity?
     @State private var settledSelection: ChatReadingIdentity?
+    @State private var openingReveal = OpeningReveal()
     @State private var followPulse = 0
     /// Last instant (non-animated) pin. A scrollTo on a lazy stack walks
     /// every row in between, so silent pins from the settle loop, structural
@@ -704,8 +705,13 @@ struct ChatView: View {
         } else {
         let rows = visibleItems
         let spinning = TranscriptFollow.spinningRow(rows)
+        #if os(macOS)
+        let docked = !Self.exactHead && (follow.pinned || follow.settling)
+        #else
+        let docked = follow.pinned || follow.settling
+        #endif
         let split = measuredTail.split(rows, generation: model.selectionGeneration,
-                                      streaming: model.busy, docked: follow.pinned || follow.settling)
+                                      streaming: model.busy, docked: docked)
         let liveRowID = model.busy && sliceOffset == 0 && !model.isShowingCachedTranscript ? rows.last?.id : nil
         let presentation = ChatPresentationIdentity(reading: model.readingIdentity, active: isActive)
         #if os(macOS)
@@ -718,7 +724,8 @@ struct ChatView: View {
                 VStack(alignment: .leading, spacing: Theme.Space.m) {
                     #if os(macOS)
                     if Self.exactHead {
-                        let _ = exactRows.setRows(split.lazy, generation: model.selectionGeneration)
+                        let _ = exactRows.setRows(split.lazy, generation: model.selectionGeneration,
+                                                  reading: model.readingIdentity.reference)
                         TranscriptExactHead(items: split.lazy, rows: exactRows) {
                             transcriptHeader(chat)
                         } row: { item in
@@ -776,6 +783,9 @@ struct ChatView: View {
                 }
                 .onDisappear { LiveMarkdownReader.remove(follow) }
                 .frame(maxWidth: ReadingRoom.laneWidth, alignment: .leading)
+                #if os(macOS)
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { [exactRows] in exactRows.noteWidth($0) }
+                #endif
                 .padding(.top, verticalPadding)
                 .padding(.bottom, sliceOffset == 0 ? 0 : verticalPadding)
                 .padding(.horizontal, Theme.Space.l)
@@ -790,9 +800,8 @@ struct ChatView: View {
             .preserveStreamingScrollback(model.busy && !follow.pinned && !follow.settling, window: window)
             .chatDropSurface(enabled: showsDropTargets, isTargeted: $transcriptDropTargeted, receive: receive)
             .overlay {
-                if settledSelection != Self.selectionKey(presentation) {
-                    OpeningSkeleton().transition(.identity)
-                }
+                OpeningSkeletonCover(model: model, key: Self.selectionKey(presentation), settled: $settledSelection,
+                             reveal: openingReveal, hasRows: !rows.isEmpty)
             }
             .chatScrollMetrics { metrics in
                 guard isActive, presentation.reading == model.readingIdentity else { return }
@@ -933,7 +942,9 @@ struct ChatView: View {
                 guard !Task.isCancelled, settleTaskID == ticket,
                       presentation.reading == model.readingIdentity else { return }
                 #if os(macOS)
-                await warmLazyEstimates(proxy, ticket: ticket, presentation: presentation)
+                if !openingReveal.revealed(Self.selectionKey(presentation)) {
+                    await warmLazyEstimates(proxy, ticket: ticket, presentation: presentation)
+                }
                 #endif
                 var previousBottomLayout: UInt64?
                 var correctionPins = 0
@@ -1000,6 +1011,7 @@ struct ChatView: View {
     private static let warmMoves = 6
     private static let warmDistance: CGFloat = 60
     #endif
+
 
     private static func selectionKey(_ presentation: ChatPresentationIdentity) -> ChatReadingIdentity {
         ChatReadingIdentity(reference: presentation.reading.reference, generation: presentation.reading.generation)
@@ -1737,6 +1749,47 @@ private struct ConversationPreviewHover: ViewModifier {
 }
 #endif
 
+private struct OpeningSkeletonCover: View {
+    let model: ChatModel
+    let key: ChatReadingIdentity
+    @Binding var settled: ChatReadingIdentity?
+    let reveal: OpeningReveal
+    let hasRows: Bool
+
+    var body: some View {
+        if settled != key, !reveal.showsAtOnce(key, ready: ready) {
+            OpeningSkeleton().transition(.identity)
+        }
+    }
+
+    private var ready: Bool {
+        #if os(macOS)
+        guard #available(macOS 15.0, *) else { return false }
+        guard hasRows, !model.openingConversation || model.isShowingCachedTranscript else { return false }
+        return !(model.currentReference.map(ChatReadingStore.shared.hasRequest(for:)) ?? false)
+        #else
+        return false
+        #endif
+    }
+}
+
+final class OpeningReveal {
+    private var key: ChatReadingIdentity?
+    private var atOnce = false
+
+    func showsAtOnce(_ key: ChatReadingIdentity, ready: @autoclosure () -> Bool) -> Bool {
+        if self.key != key {
+            self.key = key
+            atOnce = ready()
+        }
+        return atOnce
+    }
+
+    func revealed(_ key: ChatReadingIdentity) -> Bool {
+        self.key == key && atOnce
+    }
+}
+
 private struct OpeningSkeleton: View {
     @State private var showsSkeleton = false
 
@@ -2002,6 +2055,19 @@ final class TranscriptExactRows {
     @ObservationIgnored private var lastTop: CGFloat?
     @ObservationIgnored private var lastViewport: CGFloat = 0
     @ObservationIgnored private var generation: UInt64?
+    @ObservationIgnored private var reading: WorkReference?
+    @ObservationIgnored private var width: CGFloat = 0
+    @ObservationIgnored private var items: ArraySlice<ChatDisplayItem> = []
+    @ObservationIgnored private var recall: Remembered?
+
+    private struct Remembered {
+        let width: CGFloat
+        let rows: [String: (item: ChatDisplayItem, height: CGFloat)]
+    }
+
+    private static var remembered: [WorkReference: Remembered] = [:]
+    private static var rememberedOrder: [WorkReference] = []
+    private static let rememberedMost = 8
 
     static let spacing = Theme.Space.m
     /// How far beyond the screen rows are drawn, in screens. Every drawn
@@ -2012,18 +2078,23 @@ final class TranscriptExactRows {
     private static let measuredBelow: CGFloat = 1
     private static let measuredMost = 40
 
-    func setRows(_ items: ArraySlice<ChatDisplayItem>, generation: UInt64) {
+    func setRows(_ items: ArraySlice<ChatDisplayItem>, generation: UInt64, reading: WorkReference? = nil) {
         if generation != self.generation {
+            remember()
             self.generation = generation
+            self.reading = reading
+            recall = reading.flatMap { Self.remembered[$0] }
             heights.removeAll()
             lastTop = nil
             baseKnown = false
             stale = true
         }
+        self.items = items
         if items.count != ids.count || items.first?.id != ids.first || items.last?.id != ids.last
             || !zip(items, ids).allSatisfy({ $0.id == $1 }) {
             ids = items.map(\.id)
             index = Dictionary(ids.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
+            recallHeights(items)
             sizes = items.map { heights[$0.id] ?? Self.estimatedHeight($0) }
             stale = true
             rowsVersion &+= 1
@@ -2032,6 +2103,32 @@ final class TranscriptExactRows {
 
     @ObservationIgnored private(set) var rowsVersion = 0
 
+    func noteWidth(_ width: CGFloat) {
+        self.width = width
+    }
+
+    private func remember() {
+        guard let reading, width > 0, !heights.isEmpty else { return }
+        var rows: [String: (item: ChatDisplayItem, height: CGFloat)] = [:]
+        for item in items {
+            if let height = heights[item.id] { rows[item.id] = (item, height) }
+        }
+        guard !rows.isEmpty else { return }
+        Self.remembered[reading] = Remembered(width: width, rows: rows)
+        Self.rememberedOrder.removeAll { $0 == reading }
+        Self.rememberedOrder.append(reading)
+        while Self.rememberedOrder.count > Self.rememberedMost {
+            Self.remembered[Self.rememberedOrder.removeFirst()] = nil
+        }
+    }
+
+    private func recallHeights(_ items: ArraySlice<ChatDisplayItem>) {
+        guard let recall, abs(recall.width - width) < 0.5 else { return }
+        for item in items where heights[item.id] == nil {
+            if let row = recall.rows[item.id], row.item == item { heights[item.id] = row.height }
+        }
+    }
+
     var drawn: ClosedRange<Int> {
         guard !ids.isEmpty else { return 0...0 }
         let last = ids.count - 1
@@ -2039,7 +2136,7 @@ final class TranscriptExactRows {
            lower <= upper {
             return lower...upper
         }
-        return max(0, last - 30)...last
+        return max(0, last - 4)...last
     }
 
     func spaces(around drawn: ClosedRange<Int>) -> (above: CGFloat, below: CGFloat) {

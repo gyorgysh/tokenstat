@@ -29,8 +29,13 @@ extension ChatDisplayItem {
         var thinkingID = ""
         var lastBackend: String?
         var editRevisions: [String: Int] = [:]
+        var plansAfterText: [ChatDisplayItem] = []
 
         func flushText() {
+            defer {
+                items.append(contentsOf: plansAfterText)
+                plansAfterText.removeAll()
+            }
             let body = ChatQuestionText.stripping(text, streaming: running).trimmingCharacters(in: .whitespacesAndNewlines)
             if !body.isEmpty {
                 items.append(
@@ -230,7 +235,8 @@ extension ChatDisplayItem {
             if let eventBackend { lastBackend = eventBackend }
             switch agent.kind {
             case "plan":
-                flushText()
+                let insideBlock = ChatQuestionText.endsInsideBlock(text)
+                if !insideBlock { flushText() }
                 flushThinking()
                 guard let steps = agent.steps else { break }
                 if let latestPlanID { supersededPlanIDs.insert(latestPlanID) }
@@ -238,7 +244,8 @@ extension ChatDisplayItem {
                 if !steps.isEmpty {
                     let planID = "plan-\(stamp(event, items.count))"
                     latestPlanID = planID
-                    items.append(ChatDisplayItem(id: planID, kind: .plan(steps.map { ChatPlanStep(text: $0.text, status: $0.status) })))
+                    let plan = ChatDisplayItem(id: planID, kind: .plan(steps.map { ChatPlanStep(text: $0.text, status: $0.status) }))
+                    if insideBlock { plansAfterText.append(plan) } else { items.append(plan) }
                 }
             case "text":
                 flushThinking()

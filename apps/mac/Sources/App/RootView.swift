@@ -192,7 +192,7 @@ struct RootView: View {
                     }
                 }
                 expandedWorkspaces.formIntersection(incoming)
-                desktopWorkbench.retain(workspaces: incoming)
+                if !desktopWorkbench.holdsOnly(incoming) { desktopWorkbench.retain(workspaces: incoming) }
                 desktopTurnReviews = desktopTurnReviews.filter { incoming.contains($0.key) }
                 desktopCommitReviews = desktopCommitReviews.filter { incoming.contains($0.key) }
                 workspaceBrowserURLs = workspaceBrowserURLs.filter { incoming.contains($0.key) }
@@ -362,6 +362,7 @@ struct RootView: View {
                 await chat.select(chat.chats[index])
             }
         case "click":
+            TranscriptProbe.shared.noteClick()
             let index = parts.count > 1 ? Int(parts[1]) ?? 0 : 0
             let rows = Array(visibleChatEntries.prefix(chatListLimit))
             guard rows.indices.contains(index) else { return }
@@ -680,9 +681,14 @@ struct RootView: View {
                 guard route.isGlobal(.insights) else { return }
                 await model.load()
             }
+            #if os(macOS)
+            .background { SidebarChatPrewarm(chat: chat, folders: workspaces.folders) }
+            #endif
             .onChange(of: route) { _, next in
                 DiagnosticsLog.note("screen \(next.diagnosticName)")
-                if case let .workspace(id: id, section: .chat) = next { desktopWorkbench.activate(in: id) }
+                if case let .workspace(id: id, section: .chat) = next, desktopWorkbench.needsActivation(in: id) {
+                    desktopWorkbench.activate(in: id)
+                }
                 isOverlayVisible = false
                 overlayHeldByPress = false
                 applyScope(from: next)
@@ -2515,8 +2521,10 @@ struct RootView: View {
     }
 
     private func openChatEntry(_ entry: SidebarChatEntry) {
-        let folder = entry.folder
-        let conversation = entry.conversation
+        openChat(entry.conversation, in: entry.folder)
+    }
+
+    private func openChat(_ conversation: ChatConversation, in folder: WorkspaceFolder) {
         if chat.folderID == folder.id {
             openSection(.chat, in: folder.id) {
                 Task { await chat.select(conversation) }
@@ -2587,7 +2595,6 @@ struct RootView: View {
             caption: folder.isRemote
                 ? "\(folder.machineLabel ?? L10n.text("apple.rootview.remote.ffa98e02")) / \(folder.name)"
                 : folder.name,
-            folderIsOpen: chat.folderID == folder.id
         )
         .equatable()
         .id(Self.sidebarChatRowID(conversation.id))
@@ -2958,7 +2965,9 @@ struct RootView: View {
     }
 
     private func setProjectExpanded(_ id: String, _ expanded: Bool) {
-        if expanded { expandedWorkspaces.insert(id) } else { expandedWorkspaces.remove(id) }
+        if expandedWorkspaces.contains(id) != expanded {
+            if expanded { expandedWorkspaces.insert(id) } else { expandedWorkspaces.remove(id) }
+        }
         if expanded, !expandedSidebarSections.contains("projects") { setSidebarSectionExpanded("projects", true) }
         SidebarPreferences.shared.rememberExpansion("project:" + id, expanded: expanded)
     }
@@ -3595,7 +3604,6 @@ struct RootView: View {
     @ViewBuilder
     private func chatHistoryList(for folder: WorkspaceFolder, conversations incoming: [ChatConversation]) -> some View {
         let conversations = Self.holdingOrder(incoming, held: chatOrderHold.order[folder.id])
-        let isCurrent = chat.folderID == folder.id
         let expanded = expandedChatHistories.contains(folder.id)
         let selectedIndex = conversations.firstIndex { $0.id == chat.selected?.id }
         let window = ChatHistoryWindow.visible(
@@ -3623,22 +3631,12 @@ struct RootView: View {
                     isSelected: chat.selected?.id == conversation.id
                         && !showingChatOverview
                         && route == .workspace(id: folder.id, section: .chat),
-                    select: {
-                        if isCurrent {
-                            openSection(.chat, in: folder.id) {
-                                Task { await chat.select(conversation) }
-                            }
-                        } else {
-                            chat.reveal(id: conversation.id, in: folder.id)
-                            openSection(.chat, in: folder.id)
-                        }
-                    },
+                    select: { openChat(conversation, in: folder) },
                     remove: {
                         Task { await chat.remove(conversation, in: folder.id) }
                     },
                     openPull: { openPull($0, from: folder) },
-                    warmPreview: { await chat.warmConversationPreview(conversation, in: folder.id) },
-                    folderIsOpen: isCurrent
+                    warmPreview: { await chat.warmConversationPreview(conversation, in: folder.id) }
                 )
                 .equatable()
                 .id(Self.sidebarChatRowID(conversation.id))
@@ -3749,10 +3747,10 @@ struct RootView: View {
     ) {
         navigate(to: .workspace(id: folderID, section: section)) {
             #if os(macOS)
-            if section == .chat { showingChatOverview = false }
+            if section == .chat, showingChatOverview { showingChatOverview = false }
             #endif
-            workspaces.selectedID = folderID
-            lastSection[folderID] = section
+            if workspaces.selectedID != folderID { workspaces.selectedID = folderID }
+            if lastSection[folderID] != section { lastSection[folderID] = section }
             if revealInSidebar { setProjectExpanded(folderID, true) }
             #if os(macOS)
             switch section {
@@ -4074,11 +4072,11 @@ struct RootView: View {
         var transaction = Transaction()
         transaction.animation = nil
         withTransaction(transaction) {
-            route = next
+            if route != next { route = next }
             rememberPlace(next)
             #if os(macOS)
-            if case let .workspace(id: id, section: .chat) = next { mountedChatFolder = id }
-            if case let .workspace(id, .pulls) = next { mountedPullsFolder = id }
+            if case let .workspace(id: id, section: .chat) = next, mountedChatFolder != id { mountedChatFolder = id }
+            if case let .workspace(id, .pulls) = next, mountedPullsFolder != id { mountedPullsFolder = id }
             #endif
             applyScope(from: next)
             update?()
@@ -5021,7 +5019,6 @@ extension ChatSidebarConversationRow: Equatable {
             lhs.conversation == rhs.conversation && lhs.folder == rhs.folder
                 && lhs.draft == rhs.draft && lhs.runningSince == rhs.runningSince
                 && lhs.isSelected == rhs.isSelected && lhs.caption == rhs.caption
-                && lhs.folderIsOpen == rhs.folderIsOpen
         }
     }
 }
@@ -5042,7 +5039,6 @@ private struct ChatSidebarConversationRow: View {
     let openPull: (ChatPull) -> Void
     let warmPreview: () async -> Void
     var caption: String? = nil
-    var folderIsOpen = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovering = false
@@ -5064,23 +5060,28 @@ private struct ChatSidebarConversationRow: View {
             } label: {
                 HStack(spacing: Theme.Space.s) {
                     HarnessMark(id: conversation.backend, size: DisplayFit.dp(16))
-                    Text(conversation.title.isEmpty ? L10n.text("apple.rootview.untitled_conversation.31d248c4") : conversation.title)
+                    FadingLine(text: conversation.title.isEmpty ? L10n.text("apple.rootview.untitled_conversation.31d248c4") : conversation.title,
+                               reveal: isHovering)
                         .font(Theme.fit(13, weight: isSelected ? .medium : .regular))
                         .foregroundStyle(isSelected ? Color.primary : Theme.controlGlyph)
-                        .lineLimit(1)
                         .layoutPriority(1)
                     if !conversation.pulls.isEmpty {
                         SidebarChatPullMark.label(conversation.pulls)
+                            .fixedSize()
                             .hidden()
                             .anchorPreference(key: SidebarPullMarkSeat.self, value: .bounds) { $0 }
+                            .layoutPriority(2)
                     }
                     ChatDraftMark(reference: draft)
+                        .fixedSize()
+                        .layoutPriority(2)
                     Spacer(minLength: 0)
 
                     trailingState
                         .opacity(isHovering ? 0 : 1)
                         .frame(minWidth: Theme.Control.sidebarIcon, alignment: .trailing)
                         .padding(.leading, Theme.Space.s)
+                        .layoutPriority(2)
                 }
                 .padding(.leading, Self.markInset)
                 .padding(.trailing, Theme.Space.s + 2 + Theme.Control.sidebarIcon + 4)
@@ -5499,3 +5500,28 @@ private struct PendingPullOpen: Identifiable {
     let folder: WorkspaceFolder
     var id: String { pull.id }
 }
+
+#if os(macOS)
+private struct SidebarChatPrewarm: View {
+    let chat: ChatModel
+    let folders: [WorkspaceFolder]
+
+    var body: some View {
+        let entries = SidebarProjectsLayout.chatEntries(
+            folders: folders.filter { !$0.isRemote },
+            chats: { folder in
+                chat.sidebarChats(in: folder.id).filter { !chat.isUntouched($0, in: folder.id) }
+            },
+            query: "",
+            sort: .recent
+        )
+        let targets = entries.prefix(60).map { (conversation: $0.conversation, folder: $0.folder.id) }
+        Color.clear
+            .frame(width: 0, height: 0)
+            .accessibilityHidden(true)
+            .task(id: targets.map { $0.folder + "/" + $0.conversation.id }) {
+                await chat.warmSidebarChats(targets)
+            }
+    }
+}
+#endif

@@ -5,6 +5,17 @@ and MCP server. They develop together under one version number. A stable
 release carries every CLI target and the macOS desktop app. The Windows
 desktop is a review build. Newest first.
 
+## [1.29.0]
+
+### Changed
+
+- On Mac, chats in the sidebar are prepared after launch, so they open at once and without a loading placeholder.
+
+### Fixed
+
+- Plans from Codex show as a plan card instead of raw code, including in older chats.
+- On Mac, a long chat title in the sidebar fades out before the pull request and status marks instead of running under them, and scrolls into view when you hover.
+
 ## [1.28.0] - 2026-11-29
 
 ### Added

@@ -42,6 +42,7 @@ pub(crate) struct Streams {
     claude_active: HashMap<String, String>,
     claude: HashMap<String, ClaudeMessage>,
     codex: HashMap<String, Prefix>,
+    codex_break: bool,
     opencode: opencode::Parts,
 }
 
@@ -160,23 +161,41 @@ impl Streams {
     }
 
     fn codex(&mut self, value: &mut Value) -> Option<Vec<Event>> {
-        if value["type"] == "item.delta" && value["item"]["type"] == "agent_message" {
+        let is_message = value["item"]["type"] == "agent_message";
+        if value["type"] == "item.delta" && is_message {
             let id = identity(&value["item"]["id"])?;
             let text = value["item"]["text"].as_str()?;
             if !self.codex.contains_key(id) && self.codex.len() >= MAX_MESSAGES {
                 return Some(Vec::new());
             }
+            let first = !self.codex.contains_key(id);
             self.codex.entry(id.into()).or_default().observe(text);
+            if first && !text.is_empty() && std::mem::take(&mut self.codex_break) {
+                return Some(delta_event(&format!("\n\n{text}"), false));
+            }
             return Some(delta_event(text, false));
         }
-        if value["type"] == "item.completed"
-            && value["item"]["type"] == "agent_message"
-            && let Some(id) = identity(&value["item"]["id"])
-            && let Some(prefix) = self.codex.remove(id)
-            && let Some(text) = value["item"]["text"].as_str()
-            && crate::transcript::codex_rejection(Some(text)).is_none()
-        {
-            value["item"]["text"] = Value::String(prefix.remainder(text).into());
+        if value["type"] == "item.completed" && is_message {
+            let text = value["item"]["text"].as_str()?.to_owned();
+            let streamed = identity(&value["item"]["id"]).and_then(|id| self.codex.remove(id));
+            if crate::transcript::codex_rejection(Some(&text)).is_some() {
+                return None;
+            }
+            let remainder = match &streamed {
+                Some(prefix) => prefix.remainder(&text).to_owned(),
+                None if !text.is_empty() && std::mem::take(&mut self.codex_break) => {
+                    format!("\n\n{text}")
+                }
+                None => text.clone(),
+            };
+            if !text.is_empty() {
+                self.codex_break = !text.ends_with('\n');
+            }
+            value["item"]["text"] = Value::String(remainder);
+            return None;
+        }
+        if value["type"] == "item.started" && !is_message && value["item"]["type"] != "reasoning" {
+            self.codex_break = false;
         }
         None
     }
@@ -365,7 +384,29 @@ mod tests {
                 &mut p,
                 json!({"type":"item.completed","item":{"type":"agent_message","id":"two","text":"Hello 🌍!"}})
             )),
-            "Hello 🌍!"
+            "\n\nHello 🌍!"
+        );
+    }
+
+    #[test]
+    fn consecutive_codex_messages_do_not_glue_a_closing_fence_to_the_next_block() {
+        let mut p = Parser::new("codex");
+        let mut out = String::new();
+        for value in [
+            json!({"type":"item.delta","item":{"type":"agent_message","id":"a","text":"```tokenstat-plan\n{}\n```"}}),
+            json!({"type":"item.completed","item":{"type":"agent_message","id":"a","text":"```tokenstat-plan\n{}\n```"}}),
+            json!({"type":"item.started","item":{"type":"reasoning","id":"r"}}),
+            json!({"type":"item.delta","item":{"type":"agent_message","id":"b","text":"```tokenstat-plan"}}),
+            json!({"type":"item.delta","item":{"type":"agent_message","id":"b","text":"\n{}\n```"}}),
+            json!({"type":"item.completed","item":{"type":"agent_message","id":"b","text":"```tokenstat-plan\n{}\n```"}}),
+            json!({"type":"item.started","item":{"type":"command_execution","id":"c"}}),
+            json!({"type":"item.delta","item":{"type":"agent_message","id":"d","text":"Done"}}),
+        ] {
+            out.push_str(&text(&feed(&mut p, value)));
+        }
+        assert_eq!(
+            out,
+            "```tokenstat-plan\n{}\n```\n\n```tokenstat-plan\n{}\n```Done"
         );
     }
 

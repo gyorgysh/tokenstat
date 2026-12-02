@@ -82,6 +82,11 @@ enum ChatQuestionText {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    static func endsInsideBlock(_ text: String) -> Bool {
+        guard text.contains(fence) || text.contains(planFence) else { return false }
+        return stripping(text, streaming: true) != stripping(text, streaming: false)
+    }
+
     private static func opening(in line: String) -> (prefix: String, fenceLine: String, sameLineBody: String?, isPlan: Bool)? {
         var start = line.startIndex
         while start < line.endIndex, let range = line.range(of: "```", range: start..<line.endIndex) {

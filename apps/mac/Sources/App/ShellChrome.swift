@@ -731,6 +731,9 @@ struct ChromeTabStrip: View, Equatable {
     var owner: String = ""
     let select: (String) -> Void
 
+    @State private var action = ChromeTabAction()
+    @State private var fits = false
+
     /// What the strip draws. The closure is left out on purpose: no two
     /// closures compare equal, so with it every parent update re-measured
     /// all four `ViewThatFits` candidates, about 100 ms per chat switch.
@@ -740,13 +743,21 @@ struct ChromeTabStrip: View, Equatable {
     }
 
     var body: some View {
-        MemoizedSizeLayout(key: sizeKey) {
-            ViewThatFits(in: .horizontal) {
-                strip(counts: true) { _, _ in true }
-                strip(counts: false) { _, _ in true }
-                primaryStrip(limit: primary)
-                primaryStrip(limit: 2)
-                sectionMenu(tabs)
+        action.select = select
+        let bare = tabs.map { ChromeTab(id: $0.id, label: $0.label, symbol: $0.symbol) }
+        return MemoizedSizeLayout(key: sizeKey) {
+            if fits {
+                OverflowSignalLayout(overflow: { fits = false }) {
+                    strip(tabs, counts: true)
+                }
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    strip(tabs, counts: true).onAppear { fits = true }
+                    strip(bare, counts: false)
+                    primaryStrip(bare, limit: primary)
+                    primaryStrip(bare, limit: 2)
+                    sectionMenu(tabs)
+                }
             }
         }
     }
@@ -756,15 +767,16 @@ struct ChromeTabStrip: View, Equatable {
         hasher.combine(tabs)
         hasher.combine(selected)
         hasher.combine(primary)
+        hasher.combine(fits)
         hasher.combine(DisplayFit.factor)
         return hasher.finalize()
     }
 
-    private func primaryStrip(limit: Int) -> some View {
+    private func primaryStrip(_ tabs: [ChromeTab], limit: Int) -> some View {
         HStack(spacing: 2) {
             ForEach(Array(tabs.prefix(limit))) { tab in
-                ChromeTabButton(tab: tab, isSelected: tab.id == selected,
-                                showsLabel: true, showsCount: false) { select(tab.id) }
+                ChromeStripButton(tab: tab, isSelected: tab.id == selected, showsCount: false, action: action)
+                    .equatable()
             }
             if tabs.count > limit { sectionMenu(Array(tabs.dropFirst(limit))) }
         }
@@ -797,19 +809,62 @@ struct ChromeTabStrip: View, Equatable {
         .accessibilityLabel(current.map { L10n.text("apple.shellchrome.0_switch_section.dac85de8", "\($0.label)") } ?? L10n.text("apple.shellchrome.more_sections.a8e35e36"))
     }
 
-    private func strip(counts: Bool, labelled: @escaping (Int, Bool) -> Bool) -> some View {
+    private func strip(_ tabs: [ChromeTab], counts: Bool) -> some View {
         HStack(spacing: 2) {
-            ForEach(Array(tabs.enumerated()), id: \.element) { index, tab in
-                let isSelected = tab.id == selected
-                ChromeTabButton(
-                    tab: tab,
-                    isSelected: isSelected,
-                    showsLabel: labelled(index, isSelected),
-                    showsCount: counts
-                ) { select(tab.id) }
+            ForEach(tabs) { tab in
+                ChromeStripButton(tab: tab, isSelected: tab.id == selected, showsCount: counts, action: action)
+                    .equatable()
             }
         }
         .fixedSize()
+    }
+}
+
+struct OverflowSignalLayout: Layout {
+    let overflow: @MainActor () -> Void
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let child = subviews.first else { return .zero }
+        let ideal = child.sizeThatFits(.unspecified)
+        return CGSize(width: proposal.width.map { min($0, ideal.width) } ?? ideal.width, height: ideal.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let child = subviews.first else { return }
+        let ideal = child.sizeThatFits(.unspecified)
+        child.place(at: bounds.origin, anchor: .topLeading, proposal: .unspecified)
+        if bounds.width + 0.5 < ideal.width {
+            let overflow = overflow
+            DispatchQueue.main.async { overflow() }
+        }
+    }
+
+    func explicitAlignment(of guide: HorizontalAlignment, in bounds: CGRect, proposal: ProposedViewSize,
+                           subviews: Subviews, cache: inout ()) -> CGFloat? { nil }
+
+    func explicitAlignment(of guide: VerticalAlignment, in bounds: CGRect, proposal: ProposedViewSize,
+                           subviews: Subviews, cache: inout ()) -> CGFloat? { nil }
+}
+
+final class ChromeTabAction {
+    var select: (String) -> Void = { _ in }
+}
+
+private struct ChromeStripButton: View, Equatable {
+    let tab: ChromeTab
+    let isSelected: Bool
+    let showsCount: Bool
+    let action: ChromeTabAction
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.tab == rhs.tab && lhs.isSelected == rhs.isSelected
+            && lhs.showsCount == rhs.showsCount && lhs.action === rhs.action
+    }
+
+    var body: some View {
+        ChromeTabButton(tab: tab, isSelected: isSelected, showsLabel: true, showsCount: showsCount) {
+            action.select(tab.id)
+        }
     }
 }
 

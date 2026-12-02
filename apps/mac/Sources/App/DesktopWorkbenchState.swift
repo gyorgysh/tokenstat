@@ -42,6 +42,14 @@ struct DesktopWorkbenchSession {
         return state
     }
 
+    func needsActivation(in workspace: String) -> Bool {
+        workspaces[workspace] != state(in: workspace)
+    }
+
+    func holdsOnly(_ ids: Set<String>) -> Bool {
+        workspaces.keys.allSatisfy(ids.contains)
+    }
+
     mutating func activate(in workspace: String) {
         let state = state(in: workspace)
         if workspaces[workspace] != state { workspaces[workspace] = state }
