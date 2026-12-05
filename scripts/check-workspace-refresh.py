@@ -109,11 +109,14 @@ enum ClientDeviceName {
 }
 @MainActor enum ClientRemote {
     static var detailsUnavailable = false
+    static var holdChats = false
+    static var waitingForChats: CheckedContinuation<Void, Never>?
     static func ptyList(peer: String) async throws -> [PtySessionInfo] {
         if detailsUnavailable { throw BridgeError.core("transport", "sessions unavailable") }
         return [.init(id: "terminal")]
     }
     static func recentChats(peer: String) async throws -> [ChatRecentConversation] {
+        if holdChats { await withCheckedContinuation { waitingForChats = $0 } }
         if detailsUnavailable { throw BridgeError.core("transport", "chats unavailable") }
         return [.init(id: "chat")]
     }
@@ -232,6 +235,26 @@ enum ClientDeviceName {
     precondition(model.isAllowed != true && Bridge.remoteCalls == seed + 2,
                  "A queued edit refresh outlived a permission denial")
     print("Host directory recovery preserves successful quick reads, refreshes edits, and rejects stale or revoked results")
+}
+@MainActor func checkHostSections() async {
+    for invalidate in [false, true] {
+        let model = ClientHostWorkspacesModel()
+        let first = Bridge.remoteCalls
+        ClientRemote.holdChats = true
+        let read = Task { await model.connect(peerKey: "host", name: "Host", reuseRecentGit: true) }
+        await until { Bridge.remoteCalls == first + 1 && ClientRemote.waitingForChats != nil }
+        precondition(model.sessions.isEmpty && model.recentChats.isEmpty)
+        Bridge.folders(first, "project")
+        await until { model.folders == [.init(id: "project")] && model.sessions == [.init(id: "terminal")] }
+        precondition(model.recentChats.isEmpty && model.isConnecting && model.isAllowed == true)
+        if invalidate { WorkSessionContext.shared.generation += 1 }
+        ClientRemote.holdChats = false
+        ClientRemote.waitingForChats?.resume()
+        ClientRemote.waitingForChats = nil
+        await read.value
+        precondition(model.recentChats == (invalidate ? [] : [.init(id: "chat")]))
+    }
+    print("Fresh terminal sessions appear during a slow chat read, and retired connections discard late chats")
 }
 @MainActor func checkHostGitReopen() async {
     let full = WorkspaceFolder(id: "git", git: GitStatus(files: ["tracked"]))
@@ -409,6 +432,7 @@ func account(_ name: String, telemetry: Int = 0) -> Account {
         precondition(Bridge.identityCalls == 6 && Bridge.remoteCalls == 4)
         await checkHostDirectoryRecovery()
         await checkHostGitReopen()
+        await checkHostSections()
         print("Actual workspace refresh: 31 startup refreshes shared one identity read, 30 shared project reads, fresh retries and session fences")
     }
 }

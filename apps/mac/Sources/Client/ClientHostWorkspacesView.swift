@@ -461,9 +461,9 @@ final class ClientHostWorkspacesModel {
             let allowed = try await Bridge.workspaceAccessAllowed(peer: peer.key)
             try requireCurrentConnection()
             timing?.mark("access")
-            isAllowed = allowed
-            reachedHost = true
             guard allowed else {
+                isAllowed = false
+                reachedHost = true
                 if Self.recentGit?.peer == peerKey { Self.recentGit = nil }
                 needsWorkspaceRefresh = false
                 folders = []
@@ -486,6 +486,8 @@ final class ClientHostWorkspacesModel {
             let freshFolders = try await loadedFolders
             try requireCurrentConnection()
             guard !needsWorkspaceRefresh else { return }
+            isAllowed = true
+            reachedHost = true
             let pendingGit = freshFolders.contains { $0.gitStatusPending == true }
             let needsGitStatus: Bool
             if reuseRecentGit, pendingGit, let cached = Self.recentGit, cached.peer == peerKey,
@@ -507,9 +509,13 @@ final class ClientHostWorkspacesModel {
             // ready. Keep the connection guard while the other requests finish.
             async let publishedName: Void = ClientDeviceName.publish()
             let freshSessions = (try? await loadedSessions) ?? []
+            try requireCurrentConnection()
+            guard !needsWorkspaceRefresh else { return }
+            if sessions != freshSessions { sessions = freshSessions }
+
             let freshChats = (try? await loadedChats) ?? []
             try requireCurrentConnection()
-            sessions = freshSessions
+            guard !needsWorkspaceRefresh else { return }
             recentChats = freshChats
             timing?.mark("details")
             if let enrichedFolders = try await fullFolders {
