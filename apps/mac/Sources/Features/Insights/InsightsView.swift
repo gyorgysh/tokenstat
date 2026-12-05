@@ -11,11 +11,16 @@ struct InsightsView: View {
     @Bindable var model: InsightsModel
     @AppStorage("activity.scope") private var scope: ActivityScope = .allMachines
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    #if os(macOS)
+    @Environment(\.dashboardPaneActive) private var dashboardPaneActive
+    #else
+    private let dashboardPaneActive = true
+    #endif
     var accountIdentity: String = ""
     var onBackToHome: (() -> Void)?
 
     private var localSession: UInt64? {
-        scope == .thisMachine ? WorkSessionContext.shared.generation : nil
+        dashboardPaneActive && scope == .thisMachine ? WorkSessionContext.shared.generation : nil
     }
 
     private var tabs: [(tab: InsightsModel.Tab, label: String, symbol: String)] {
@@ -78,11 +83,19 @@ struct InsightsView: View {
                     }
                 }
             )
+            #if os(macOS)
+            .dashboardChrome(height: DetailChromeBarHeight)
+            #endif
             if scope == .allMachines {
-                AccountInsightsContent().id(accountIdentity)
+                if dashboardPaneActive { AccountInsightsContent().id(accountIdentity) }
             } else {
                 TabStrip(tabs: tabs, selection: $model.tab)
-                content
+                    #if os(macOS)
+                    .dashboardChrome(height: TabStrip<InsightsModel.Tab>.height)
+                    #endif
+                if dashboardPaneActive || model.tab == .overview {
+                    content
+                }
             }
         }
         .desktopPaneBackground()
@@ -91,8 +104,10 @@ struct InsightsView: View {
             await model.load()
         }
         .overlay(alignment: .bottomTrailing) {
-            TransientToast(message: $model.actionMessage, severity: .success)
-                .padding(Theme.Space.l)
+            if dashboardPaneActive {
+                TransientToast(message: $model.actionMessage, severity: .success)
+                    .padding(Theme.Space.l)
+            }
         }
     }
 
@@ -142,6 +157,9 @@ struct InsightsView: View {
             .padding(Theme.Space.m)
             .animation(.easeOut(duration: 0.18), value: isWarming)
         }
+        #if os(macOS)
+        .dashboardScrollReset()
+        #endif
     }
 
     private var isWarming: Bool {
@@ -484,6 +502,11 @@ private struct InsightRanking: View {
 
 private struct DailyChart: View {
     var rows: [Bucket]
+    #if os(macOS)
+    @Environment(\.dashboardPaneActive) private var dashboardPaneActive
+    #else
+    private let dashboardPaneActive = true
+    #endif
     @State private var selectedDay: String?
     @State private var showsValue = false
 
@@ -505,6 +528,19 @@ private struct DailyChart: View {
     }
 
     var body: some View {
+        chartContent
+            #if os(macOS)
+            .onChange(of: dashboardPaneActive) { _, active in
+                if !active {
+                    selectedDay = nil
+                    showsValue = false
+                }
+            }
+            #endif
+    }
+
+    @ViewBuilder
+    private var chartContent: some View {
         if rows.isEmpty {
             EmptyHint(
                 symbol: "calendar.badge.exclamationmark",
@@ -560,6 +596,7 @@ private struct DailyChart: View {
                     }
                     Rectangle().fill(.clear).contentShape(Rectangle())
                         .onContinuousHover { phase in
+                            guard dashboardPaneActive else { return }
                             switch phase {
                             case .active(let location):
                                 guard let frame = proxy.plotFrame, geo[frame].contains(location) else {

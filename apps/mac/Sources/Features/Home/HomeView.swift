@@ -14,6 +14,11 @@ struct HomeView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.hostReady) private var hostReady
+    #if os(macOS)
+    @Environment(\.dashboardPaneActive) private var dashboardPaneActive
+    #else
+    private let dashboardPaneActive = true
+    #endif
     var onShowAccount: () -> Void
     @Bindable var scanner: InsightsModel
     var onOpenPin: (PinnedWorkStore.Pin) -> Void
@@ -48,6 +53,9 @@ struct HomeView: View {
                     }
                 }
             }
+            #if os(macOS)
+            .dashboardChrome(height: DetailChromeBarHeight)
+            #endif
             ScrollView {
                 WidthReader { width in
                     LazyVStack(alignment: .leading, spacing: Theme.Space.s) {
@@ -57,7 +65,7 @@ struct HomeView: View {
 
                         if model.needsAccountSignIn { accountSignInPrompt }
                         profile
-                        if let setupHints { SetupHintsCard(state: setupHints) }
+                        if let setupHints { SetupHintsCard(state: setupHints, isActive: dashboardPaneActive) }
                         if layout.sections.isEmpty {
                             clearHome
                         } else {
@@ -71,29 +79,43 @@ struct HomeView: View {
                 }
                 .padding(Theme.Space.s)
             }
+            #if os(macOS)
+            .dashboardScrollReset()
+            #endif
         }
         .desktopPaneBackground()
         #if os(macOS)
         .sheet(isPresented: $editingHome) {
             DesktopHomeEditor(layout: layout, emptyReason: emptyReason)
         }
+        .onChange(of: dashboardPaneActive) { _, active in
+            guard !active else { return }
+            editingHome = false
+            model.hover(day: nil)
+            heatmapHover?.update(nil)
+        }
         #endif
         .onDisappear { model.hover(day: nil) }
-        .onChange(of: savedScope) { _, scope in Task { await model.setScope(scope) } }
-        .task {
+        .onChange(of: savedScope) { _, scope in
+            guard dashboardPaneActive else { return }
+            Task { await model.setScope(scope) }
+        }
+        .task(id: dashboardPaneActive) {
+            guard dashboardPaneActive else { return }
             #if os(macOS)
             try? await AgentProfileCatalog.shared.refresh()
             #endif
+            guard !Task.isCancelled else { return }
             await Self.waitForHost()
             guard !Task.isCancelled else { return }
             await model.setScope(savedScope)
             await model.refreshIfStale()
         }
         .onChange(of: layout.hidden.contains(.limits)) { _, hidden in
-            if hidden { model.hidePlanLimits() }
+            if dashboardPaneActive && hidden { model.hidePlanLimits() }
         }
-        .task(id: "\(layout.hidden.contains(.limits))-\(scenePhase)") {
-            guard !layout.hidden.contains(.limits) else { return }
+        .task(id: "\(layout.hidden.contains(.limits))-\(scenePhase)-\(dashboardPaneActive)") {
+            guard dashboardPaneActive, !layout.hidden.contains(.limits) else { return }
             guard scenePhase == .active else { return }
             await Self.waitForHost()
             try? await Task.sleep(for: .milliseconds(250))
@@ -104,13 +126,15 @@ struct HomeView: View {
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            guard phase == .active else { return }
+            guard dashboardPaneActive, phase == .active else { return }
             Task { await model.refreshIfStale() }
         }
         .onReceive(NotificationCenter.default.publisher(for: .archiveDidChange)) { _ in
+            guard dashboardPaneActive else { return }
             Task { await model.reloadAfterSync() }
         }
         .onReceive(NotificationCenter.default.publisher(for: .tokenstatEntitlementDidChange)) { _ in
+            guard dashboardPaneActive else { return }
             Task { await model.refresh() }
         }
     }
@@ -217,9 +241,9 @@ struct HomeView: View {
 
     private static func waitForHost() async {
         for _ in 0..<100 {
+            if Task.isCancelled { return }
             if await Bridge.hostSettled() { return }
             try? await Task.sleep(for: .milliseconds(50))
-            if Task.isCancelled { return }
         }
     }
 

@@ -3235,6 +3235,18 @@ struct RootView: View {
     /// surface is kept mounted separately so its terminals are not destroyed.
     @ViewBuilder
     private var nonWorkspaceDetail: some View {
+        if #available(macOS 15.0, *), let section = route.globalSection,
+           section == .home || section == .insights {
+            DashboardPanes(section: section, home: { routeDetail(.global(.home)) },
+                           insights: { routeDetail(.global(.insights)) })
+                .id(WorkSessionContext.shared.generation)
+        } else {
+            routeDetail(route)
+        }
+    }
+
+    @ViewBuilder
+    private func routeDetail(_ route: Route) -> some View {
         switch route {
         case .workspace(_, .sessions), .workspace(_, .changes),
              .workspace(_, .files), .workspace(_, .browser):

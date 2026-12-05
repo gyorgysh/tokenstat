@@ -15,6 +15,7 @@ struct SetupHintsState {
 
 struct SetupHintsCard: View {
     let state: SetupHintsState
+    var isActive = true
     @AppStorage("setupHints.hidden") private var hidden = false
 
     private enum Step: Int, CaseIterable { case account, remote, device }
@@ -58,7 +59,10 @@ struct SetupHintsCard: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).strokeBorder(Theme.border))
-            .task { await state.onLoad() }
+            .task(id: isActive) {
+                guard isActive else { return }
+                await state.onLoad()
+            }
         }
     }
 

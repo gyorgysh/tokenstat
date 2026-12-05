@@ -229,6 +229,7 @@ with tempfile.TemporaryDirectory(prefix='tokenstat-desktop-navigation-') as temp
 
 browser = (root / 'apps/mac/Sources/Features/Workspaces/BrowserView.swift').read_text()
 target = (root / 'apps/mac/Sources/Features/Workspaces/BrowserHistory.swift').read_text()
+shell = (root / 'apps/mac/Sources/App/ShellChrome.swift').read_text()
 native = '\n'.join([
     'import SwiftUI\nimport AppKit\nimport WebKit\nimport Observation',
     'enum L10n { static func text(_ key: String) -> String { key } }',
@@ -245,6 +246,9 @@ native = '\n'.join([
     (root / 'apps/mac/Sources/App/DesktopWorkbenchState.swift').read_text(),
     (root / 'apps/mac/Sources/App/DesktopWorkbenchResize.swift').read_text(),
     (root / 'apps/mac/Sources/App/RetainedPaneLayout.swift').read_text(),
+    declaration(shell, 'private struct DashboardPaneActiveKey:'),
+    declaration(shell, 'extension EnvironmentValues {\n    var dashboardPaneActive:'),
+    declaration(shell, 'struct DashboardPanes<'),
     '''extension View {
         func retainedPane(isActive: Bool) -> some View { RetainedPaneLayout(isActive: isActive) { self } }
     }''',
@@ -359,6 +363,60 @@ private struct NavigationSurface: View {
     }
 ''' + declaration((root / 'apps/mac/Sources/App/RootView.swift').read_text(), 'private func workspaceCompanionPane(browserPanes:') + r'''
 }
+enum GlobalSection: Hashable { case home, insights, machines }
+private enum DashboardRoute {
+    case global(GlobalSection)
+    var globalSection: GlobalSection? {
+        switch self { case let .global(section): section }
+    }
+}
+@MainActor @Observable private final class WorkSessionContext {
+    static let shared = WorkSessionContext()
+    var generation: UInt64 = 0
+}
+@MainActor @Observable private final class DashboardNavigationProbe {
+    var route: DashboardRoute = .global(.home)
+}
+private struct DashboardProbe: View {
+    let section: GlobalSection
+    let activity: DashboardActivity
+    @Environment(\.dashboardPaneActive) private var isActive
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var identity = UUID()
+
+    var body: some View {
+        Text(String(describing: section))
+            .onChange(of: isEnabled, initial: true) { _, enabled in activity.enabled[section] = enabled }
+            .task(id: isActive) {
+                activity.identities[section, default: []].insert(identity)
+                guard isActive else { return }
+                let invocation = UUID()
+                activity.active[invocation] = section
+                defer { activity.active.removeValue(forKey: invocation) }
+                try? await Task.sleep(for: .seconds(60))
+            }
+    }
+}
+@MainActor private final class DashboardActivity {
+    var identities: [GlobalSection: Set<UUID>] = [:]
+    var active: [UUID: GlobalSection] = [:]
+    var enabled: [GlobalSection: Bool] = [:]
+    func runsOnly(_ section: GlobalSection) -> Bool { Array(active.values) == [section] }
+}
+private struct DashboardProbeHost: View {
+    let navigation: DashboardNavigationProbe
+    let activity: DashboardActivity
+    var route: DashboardRoute { navigation.route }
+    var body: some View { nonWorkspaceDetail }
+    @ViewBuilder func routeDetail(_ route: DashboardRoute) -> some View {
+        if let section = route.globalSection, section != .machines {
+            DashboardProbe(section: section, activity: activity)
+        } else {
+            Text("Other route")
+        }
+    }
+''' + declaration(desktop_root, '@ViewBuilder\n    private var nonWorkspaceDetail:') + r'''
+}
 @main struct NativeCheck {
     @MainActor static func wait(_ condition: () -> Bool) async {
         for _ in 0..<300 {
@@ -430,6 +488,28 @@ private struct NavigationSurface: View {
         precondition(identities.values["browser:second"] != browserIdentity,
                      "A repository-specific native tool inherited another repository's state")
         print("PASS: actual workbench keeps inspector identity across repositories while scoping native tools independently")
+
+        if #available(macOS 15.0, *) {
+            let route = DashboardNavigationProbe(), activity = DashboardActivity()
+            window.contentView = NSHostingView(rootView: DashboardProbeHost(navigation: route, activity: activity))
+            await wait { activity.runsOnly(.home) }
+            precondition(activity.identities[.insights] == nil, "Dashboard mounted Insights before first visit")
+            for (visible, hidden) in [(GlobalSection.insights, GlobalSection.home), (.home, .insights), (.insights, .home)] {
+                route.route = .global(visible)
+                await wait { activity.runsOnly(visible) && activity.enabled[visible] == true && activity.enabled[hidden] == false }
+                precondition(activity.identities[.home]?.count == 1 && activity.identities[.insights]?.count == 1,
+                             "Dashboard duplicated a pane while switching within the pair")
+            }
+            WorkSessionContext.shared.generation += 1
+            await wait { activity.runsOnly(.insights) && activity.identities[.insights]?.count == 2 }
+            precondition(activity.identities[.home]?.count == 1, "New owner inherited the previous owner's visited Home")
+            route.route = .global(.machines)
+            await wait { activity.active.isEmpty }
+            route.route = .global(.home)
+            await wait { activity.runsOnly(.home) && activity.identities[.home]?.count == 2 }
+            precondition(activity.identities[.insights]?.count == 2, "Leaving the pair kept its hidden view alive")
+            print("PASS: dashboard mounts on demand, disables and cancels hidden panes, and resets across session and route boundaries")
+        }
     }
 }
 '''

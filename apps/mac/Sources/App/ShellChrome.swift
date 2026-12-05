@@ -194,6 +194,96 @@ struct DesktopPaneBackground: ViewModifier {
     }
 }
 
+private struct DashboardPaneActiveKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
+extension EnvironmentValues {
+    var dashboardPaneActive: Bool {
+        get { self[DashboardPaneActiveKey.self] }
+        set { self[DashboardPaneActiveKey.self] = newValue }
+    }
+}
+
+struct DashboardPanes<Home: View, Insights: View>: View {
+    let section: GlobalSection
+    let home: () -> Home
+    let insights: () -> Insights
+    @State private var visited: Set<GlobalSection> = []
+
+    var body: some View {
+        ZStack {
+            if section == .home || visited.contains(.home) {
+                pane(.home, content: home)
+            }
+            if section == .insights || visited.contains(.insights) {
+                pane(.insights, content: insights)
+            }
+        }
+        .onChange(of: section, initial: true) { _, destination in
+            visited.insert(destination)
+        }
+    }
+
+    private func pane<Content: View>(_ destination: GlobalSection, content: () -> Content) -> some View {
+        let active = section == destination
+        return content()
+            .environment(\.dashboardPaneActive, active)
+            .retainedPane(isActive: active)
+            .opacity(active ? 1 : 0)
+            .disabled(!active)
+            .allowsHitTesting(active)
+            .accessibilityHidden(!active)
+            .zIndex(active ? 1 : 0)
+    }
+}
+
+@available(macOS 15.0, *)
+private struct DashboardScrollReset: ViewModifier {
+    @Environment(\.dashboardPaneActive) private var isActive
+    @State private var position = ScrollPosition(edge: .top)
+
+    func body(content: Content) -> some View {
+        content.scrollPosition($position)
+            .onChange(of: isActive) { _, active in
+                if !active { position.scrollTo(edge: .top) }
+            }
+    }
+}
+
+private struct DashboardChrome: ViewModifier {
+    @Environment(\.dashboardPaneActive) private var isActive
+    let height: CGFloat
+
+    func body(content: Content) -> some View {
+        if isActive {
+            content
+        } else {
+            Color.clear.frame(height: height)
+        }
+    }
+}
+
+extension View {
+    @ViewBuilder
+    func dashboardChrome(height: CGFloat) -> some View {
+        if #available(macOS 15.0, *) {
+            modifier(DashboardChrome(height: height))
+        } else {
+            self
+        }
+    }
+
+    @ViewBuilder
+    func dashboardScrollReset() -> some View {
+        if #available(macOS 15.0, *) {
+            modifier(DashboardScrollReset())
+        } else {
+            self
+        }
+    }
+}
+
 struct DesktopChromeSurface: View {
     let sidebarWidth: CGFloat
     var drag: ShellColumnDrag?

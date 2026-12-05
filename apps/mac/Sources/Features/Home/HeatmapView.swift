@@ -30,6 +30,11 @@ struct HeatmapView: View {
     var selectedDate: String?
     var onHover: ((HeatCell?) -> Void)?
 
+    #if os(macOS)
+    @Environment(\.dashboardPaneActive) private var dashboardPaneActive
+    #else
+    private let dashboardPaneActive = true
+    #endif
     @State private var hovered: HoveredSlot?
 
     static let coordinateSpace = "tokenstat.window"
@@ -65,7 +70,11 @@ struct HeatmapView: View {
 
             footer
         }
-        #if !os(macOS)
+        #if os(macOS)
+        .onChange(of: dashboardPaneActive) { _, active in
+            if !active { setHovered(nil) }
+        }
+        #else
         .accessibilityElement(children: .contain)
         .accessibilityChildren {
             ForEach(accessibleDays, id: \.day.date) { item in
@@ -163,6 +172,7 @@ struct HeatmapView: View {
             Color.clear
                 .contentShape(Rectangle())
                 .onContinuousHover { phase in
+                    guard dashboardPaneActive else { return }
                     switch phase {
                     case let .active(location):
                         setHovered(layout.slot(at: location, in: calendar.rows))
@@ -173,7 +183,7 @@ struct HeatmapView: View {
                 .gesture(
                     SpatialTapGesture()
                         .onEnded { event in
-                            guard let slot = layout.slot(at: event.location, in: calendar.rows),
+                            guard dashboardPaneActive, let slot = layout.slot(at: event.location, in: calendar.rows),
                                   !slot.day.isLocked
                             else {
                                 return
@@ -185,8 +195,10 @@ struct HeatmapView: View {
         .frame(width: layout.contentWidth, height: layout.contentHeight, alignment: .topLeading)
         #if os(macOS)
         .background {
-            HeatmapAccessibilityView(rows: calendar.rows, cell: layout.cell, gap: layout.gap, onSelect: onSelect)
-                .allowsHitTesting(false)
+            if dashboardPaneActive {
+                HeatmapAccessibilityView(rows: calendar.rows, cell: layout.cell, gap: layout.gap, onSelect: onSelect)
+                    .allowsHitTesting(false)
+            }
         }
         #endif
         // One GeometryReader for the whole grid reports the hovered cell's
