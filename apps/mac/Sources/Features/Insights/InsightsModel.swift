@@ -87,7 +87,6 @@ final class InsightsModel {
         didSet {
             guard period != oldValue else { return }
             focusedDay = nil
-            reload()
         }
     }
 
@@ -115,7 +114,6 @@ final class InsightsModel {
     }
 
     private var archiveRevision: UInt64 = 0
-    @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var snapshotRead: SnapshotRead?
     @ObservationIgnored private var navigationSnapshot: (key: SnapshotKey, received: ContinuousClock.Instant)?
     @ObservationIgnored private var refreshGeneration: UInt64 = 0
@@ -127,13 +125,11 @@ final class InsightsModel {
         guard focusedDay != day else { return }
         focusedDay = day
         selected = nil
-        reload()
     }
 
     func clearFocusedDay() {
         guard focusedDay != nil else { return }
         focusedDay = nil
-        reload()
     }
 
     var query: Query {
@@ -166,14 +162,6 @@ final class InsightsModel {
         }
     }
 
-    func reload() {
-        loadTask?.cancel()
-        // Reserve the fresh read before a simultaneous view load can join the
-        // previous snapshot or start another request for this route.
-        let read = startSnapshotRead(for: snapshotKey)
-        loadTask = Task { await receiveSnapshot(read) }
-    }
-
     // The visible local pane observes this key. Hidden panes pick up the latest
     // revision on entry without starting a report for every background scan.
     func archiveDidChange(from source: InsightsModel? = nil) {
@@ -186,7 +174,7 @@ final class InsightsModel {
         return SnapshotKey(query: query, scope: context.scope, session: context.generation, archiveRevision: archiveRevision)
     }
 
-    private func refresh() async {
+    func refresh() async {
         guard !Task.isCancelled else { return }
         await receiveSnapshot(startSnapshotRead(for: snapshotKey))
     }

@@ -76,13 +76,12 @@ struct InsightsSnapshot {
         precondition(Bridge.calls == 1, "Warm navigation repeated the current snapshot")
 
         Bridge.revision = 2
-        model.reload()
-        await wait { model.totals?.revision == 2 }
+        await model.refresh()
         precondition(Bridge.calls == 2, "Explicit archive invalidation must bypass navigation freshness")
 
         Bridge.revision = 3
         model.period = .month
-        await wait { model.totals?.revision == 3 }
+        await model.load()
         precondition(Bridge.calls == 3, "A changed query needs a new snapshot")
 
         session.generation += 1
@@ -91,8 +90,8 @@ struct InsightsSnapshot {
         precondition(Bridge.calls == 4 && model.totals?.revision == 4, "A new session must refresh even in the same scope")
 
         Bridge.shouldFail = true
-        model.reload()
-        await wait { model.errorMessage != nil }
+        await model.refresh()
+        precondition(model.errorMessage != nil)
         Bridge.shouldFail = false
         await model.load()
         precondition(Bridge.calls == 6 && model.errorMessage == nil, "Navigation must retry a failed refresh")
@@ -127,6 +126,11 @@ struct InsightsSnapshot {
         let start = Bridge.calls
         await model.load()
         let oldKey = model.snapshotKey
+        model.focusOn(day: "2026-11-15")
+        precondition(model.snapshotKey != oldKey)
+        model.clearFocusedDay()
+        precondition(model.snapshotKey == oldKey && Bridge.calls == start + 1,
+                     "Leaving a focused day must not start a hidden full-archive read")
         Bridge.revision = 11
         for _ in 0..<8 { model.archiveDidChange() }
         await Task.yield()
@@ -229,7 +233,8 @@ struct InsightsSnapshot {
         if changesSession {
             WorkSessionContext.shared.generation += 1
         } else {
-            model.reload()
+            Task { await model.refresh() }
+            await wait { Bridge.pending[start + 2] != nil }
         }
         let current = Task { await model.load() }
         await wait { Bridge.pending[start + 2] != nil }
