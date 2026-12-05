@@ -7,10 +7,11 @@ import WebKit
 private struct ChartAppearanceFixture: View {
     let source: String
     let dark: Bool
+    var reading = 0
     var body: some View {
         ScrollView {
             VStack(spacing: 0) {
-                ChatChartView(source: source).padding(12)
+                ChatChartView(source: source).id(reading).padding(12)
                 Color.clear.frame(height: 700)
             }
         }
@@ -124,6 +125,26 @@ private struct ChartAppearanceFixture: View {
             if let scroll = view as? NSScrollView { return scroll }
             return view.subviews.lazy.compactMap(nativeScroll).first
         }
+        func viewport(_ view: NSView) -> ChartViewportView? {
+            if let viewport = view as? ChartViewportView { return viewport }
+            return view.subviews.lazy.compactMap(viewport).first
+        }
+        let previousViewport = viewport(host)!
+        let measuredHeight = previousViewport.bounds.height
+        precondition(measuredHeight != 430, "The fixture must distinguish the real chart height from its opening estimate")
+        host.rootView = ChartAppearanceFixture(source: source, dark: true, reading: 1)
+        host.layoutSubtreeIfNeeded()
+        let reopened = viewport(host)!
+        precondition(reopened !== previousViewport && reopened.bounds.height == measuredHeight,
+                     "A fresh transcript row must reserve its cached chart height on the first layout")
+        wait("The fresh transcript row did not attach a browser") { browser(reopened) != nil }
+        let reopenedBrowser = browser(reopened)!
+        beforeRender(reopenedBrowser, dark: true, cached: true)
+        render(reopenedBrowser)
+        _ = evaluate(reopenedBrowser, "document.getElementById('table-toggle').click()")
+        wait("Opening Data must still expand the chart") { reopened.bounds.height > measuredHeight }
+        _ = evaluate(reopenedBrowser, "document.getElementById('table-toggle').click()")
+        wait("Closing Data must restore the live chart height") { reopened.bounds.height == measuredHeight }
         let scroll = nativeScroll(host)!
         for _ in 0..<3 {
             let previous = browser(host)!

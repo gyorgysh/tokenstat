@@ -29,7 +29,8 @@ struct ChatChartView: View {
             } else {
                 ChartWebView(source: source, dark: colorScheme == .dark, panel: Theme.panel.resolve(in: environment), reduceMotion: reduceMotion,
                              height: $height, onExport: export, onError: { failure = $0 })
-                    .frame(height: height)
+                    .frame(idealHeight: height)
+                    .fixedSize(horizontal: false, vertical: true)
                     .background(Theme.panel)
                     .accessibilityIdentifier("chat.chart")
             }
@@ -79,10 +80,16 @@ private struct ChartWebView: ChartRepresentable {
     #if os(macOS)
     func makeNSView(context: Context) -> ChartViewportView { makeViewport(context.coordinator) }
     func updateNSView(_ view: ChartViewportView, context: Context) { context.coordinator.update(self); view.scheduleVisibilityUpdate() }
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: ChartViewportView, context: Context) -> CGSize? {
+        context.coordinator.size(for: proposal.width)
+    }
     static func dismantleNSView(_ view: ChartViewportView, coordinator: Coordinator) { view.shutdown(); coordinator.dispose() }
     #else
     func makeUIView(context: Context) -> ChartViewportView { makeViewport(context.coordinator) }
     func updateUIView(_ view: ChartViewportView, context: Context) { context.coordinator.update(self); view.scheduleVisibilityUpdate() }
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: ChartViewportView, context: Context) -> CGSize? {
+        context.coordinator.size(for: proposal.width)
+    }
     static func dismantleUIView(_ view: ChartViewportView, coordinator: Coordinator) { view.shutdown(); coordinator.dispose() }
     #endif
 
@@ -274,6 +281,7 @@ private struct ChartWebView: ChartRepresentable {
         private var rendered = ""
         private var renderGeneration = 0
         private var prepared: RenderRequest?
+        private var measured: (token: String, width: CGFloat, height: CGFloat)?
         fileprivate var stopped = false
         init(_ owner: ChartWebView) { self.owner = owner }
         fileprivate func prepare() -> RenderRequest {
@@ -283,6 +291,19 @@ private struct ChartWebView: ChartRepresentable {
             let request = RenderRequest(inputs, previous: prepared)
             prepared = request
             return request
+        }
+        func size(for width: CGFloat?) -> CGSize? {
+            guard let width, width.isFinite, width > 0 else { return nil }
+            let height: CGFloat
+            if let measured, measured.token == prepared?.paintToken, measured.width == width {
+                height = measured.height
+            } else if ChartPreviewCache.hasEntries,
+                      let cached = ChartPreviewCache.height(for: prepare().previewKey(width: width)) {
+                height = cached
+            } else {
+                height = owner.height
+            }
+            return CGSize(width: width, height: height)
         }
         func update(_ owner: ChartWebView) {
             let appearanceChanged = self.owner.dark != owner.dark || self.owner.panel != owner.panel
@@ -385,7 +406,9 @@ private struct ChartWebView: ChartRepresentable {
             capturing = true
             pendingCapture = false
             let revision = rendered
-            let key = prepare().previewKey(width: webView.bounds.width)
+            let request = prepare()
+            let width = webView.bounds.width
+            let key = request.previewKey(width: width)
             let configuration = WKSnapshotConfiguration()
             configuration.afterScreenUpdates = true
             configuration.snapshotWidth = NSNumber(value: Double(min(webView.bounds.width, 900)))
@@ -404,7 +427,9 @@ private struct ChartWebView: ChartRepresentable {
                     self.owner.onError(L10n.text("common.chart.unavailable"))
                     return
                 }
-                ChartPreviewCache.store(image, key: key)
+                let measured = self.measured
+                let height = measured?.token == request.paintToken && measured?.width == width ? measured?.height : nil
+                ChartPreviewCache.store(image, key: key, height: height)
                 surface.reveal()
                 #if os(macOS)
                 if ChartRendererStandby.isEnabled {
@@ -439,6 +464,7 @@ private struct ChartWebView: ChartRepresentable {
                     DispatchQueue.main.async { [weak self, weak browser = message.webView] in
                         guard let self, !self.stopped, let browser, self.webView === browser,
                               self.prepared?.paintToken == token else { return }
+                        self.measured = (token, browser.bounds.width, CGFloat(value))
                         self.owner.height = CGFloat(value)
                     }
                 }
@@ -485,7 +511,8 @@ private typealias ChartPreviewImageView = UIImageView
 private enum ChartPreviewCache {
     private final class Entry: NSObject {
         let image: ChartPreviewImage
-        init(_ image: ChartPreviewImage) { self.image = image }
+        let height: CGFloat?
+        init(_ image: ChartPreviewImage, height: CGFloat?) { self.image = image; self.height = height }
     }
     private static let images: NSCache<NSString, Entry> = {
         let cache = NSCache<NSString, Entry>()
@@ -509,7 +536,9 @@ private enum ChartPreviewCache {
         order.removeAll { $0 == key }; order.append(key)
         return image
     }
-    static func store(_ image: ChartPreviewImage, key: String) {
+    static var hasEntries: Bool { !order.isEmpty }
+    static func height(for key: String) -> CGFloat? { images.object(forKey: key as NSString)?.height }
+    static func store(_ image: ChartPreviewImage, key: String, height: CGFloat? = nil) {
         #if os(macOS)
         let pixels = image.representations.map { $0.pixelsWide * $0.pixelsHigh }.max() ?? 0
         #else
@@ -519,7 +548,7 @@ private enum ChartPreviewCache {
         let cost = pixels * 4
         remove(key)
         while (bytes + cost > 32 * 1024 * 1024 || order.count >= 12), let oldest = order.first { remove(oldest) }
-        images.setObject(Entry(image), forKey: key as NSString, cost: cost)
+        images.setObject(Entry(image, height: height), forKey: key as NSString, cost: cost)
         costs[key] = cost; bytes += cost; order.append(key)
     }
 }
