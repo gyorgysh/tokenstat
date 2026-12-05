@@ -31,7 +31,7 @@ enum WorkReference { struct Scope: Equatable, Sendable { let identity: String } 
     func resolveLocalHostIdentity() async {}
 }
 struct ChatConversation: Equatable, Sendable { let id: String }
-struct ChatBackend: Sendable { let id: String }
+struct ChatBackend: Sendable, Equatable { let id: String }
 struct Voices: Sendable { let personas: [String]; let defaultId: String }
 struct AgentProfiles: Sendable {}
 @MainActor final class ProfileCatalogStub {

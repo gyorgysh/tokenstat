@@ -271,5 +271,6 @@ source.write_text('\n'.join(pieces))
 binary = output / 'native-chat-drop-qa'
 subprocess.run(['swiftc', '-parse-as-library', '-swift-version', '5', '-module-cache-path', str(output / 'ModuleCache'),
     str(source), str(root / 'apps/mac/Sources/Features/Workspaces/Chat/ChatDropSurface.swift'),
+    str(root / 'apps/mac/Sources/Features/Workspaces/Chat/ChatDragSession.swift'),
     str(root / 'apps/mac/Sources/Features/Workspaces/Chat/ChatDraftView.swift'), '-o', str(binary)], check=True)
 subprocess.run([str(binary), str(output)], check=True, timeout=90)
