@@ -12,7 +12,7 @@ struct ClientHomeMachinesSection: View {
     @Environment(AccountModel.self) private var account
     @Environment(ClientNavigationModel.self) private var navigation
 
-    private var hosts: [Machine] {
+    private var onlineHosts: [Machine] {
         let thisID = account.account?.thisMachineID
         return (account.account?.machines ?? []).filter { machine in
             guard machine.isHost, machine.online == true else { return false }
@@ -23,6 +23,7 @@ struct ClientHomeMachinesSection: View {
     }
 
     var body: some View {
+        let hosts = onlineHosts
         if !hosts.isEmpty {
             VStack(alignment: .leading, spacing: Theme.Space.s) {
                 HStack(alignment: .center, spacing: Theme.Space.s) {

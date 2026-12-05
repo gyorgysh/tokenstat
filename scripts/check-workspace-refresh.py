@@ -39,9 +39,12 @@ struct Account { var thisMachineID: String?; let machines: [Machine] }
 ''' + directory + r'''
 struct Identity { let key: String; let label: String }
 struct Peer { let key: String }
+struct GitStatus: Equatable { var files: [String] }
 struct WorkspaceFolder: Equatable {
     let id: String
     var gitStatusPending: Bool? = nil
+    var git: GitStatus? = nil
+    var name: String = ""
 }
 enum BridgeError: LocalizedError {
     case core(String, String)
@@ -66,6 +69,7 @@ enum ClientDeviceName {
     static let marketing = "Phone"
     static func publish() async {}
 }
+@MainActor final class WorkAccessStore { static let shared = WorkAccessStore(); var generation: UInt64 = 0 }
 @MainActor final class WorkSessionContext {
     static let shared = WorkSessionContext()
     var scope: String? = "A"
@@ -73,6 +77,7 @@ enum ClientDeviceName {
 }
 @MainActor enum EcosystemPublisher { static var lease: Int? = 1 }
 @MainActor enum Bridge {
+    static var allowed = true
     static var identities: [CheckedContinuation<Identity, Error>?] = []
     static var identityCalls = 0, remoteCalls = 0
     static var includeGitRequests: [Bool] = []
@@ -85,7 +90,7 @@ enum ClientDeviceName {
     static func peers() async throws -> [Peer] { [.init(key: "host")] }
     static func pair(key: String, label: String, address: String) async throws -> Peer { .init(key: key) }
     static func setTunnel(_ enabled: Bool) async throws -> Bool { enabled }
-    static func workspaceAccessAllowed(peer: String) async throws -> Bool { true }
+    static func workspaceAccessAllowed(peer: String) async throws -> Bool { allowed }
     static func askWorkspaceAccess(peer: String) async throws -> Bool { true }
     static func remoteWorkspaces(peer: Peer, includeGit: Bool = true) async throws -> [WorkspaceFolder] {
         remoteCalls += 1
@@ -101,9 +106,16 @@ enum ClientDeviceName {
         folderResult(i, .success([.init(id: id, gitStatusPending: pending)]))
     }
 }
-enum ClientRemote {
-    static func ptyList(peer: String) async throws -> [PtySessionInfo] { [.init(id: "terminal")] }
-    static func recentChats(peer: String) async throws -> [ChatRecentConversation] { [.init(id: "chat")] }
+@MainActor enum ClientRemote {
+    static var detailsUnavailable = false
+    static func ptyList(peer: String) async throws -> [PtySessionInfo] {
+        if detailsUnavailable { throw BridgeError.core("transport", "sessions unavailable") }
+        return [.init(id: "terminal")]
+    }
+    static func recentChats(peer: String) async throws -> [ChatRecentConversation] {
+        if detailsUnavailable { throw BridgeError.core("transport", "chats unavailable") }
+        return [.init(id: "chat")]
+    }
 }
 @MainActor final class Model {
     let ownerScope = WorkSessionContext.shared.scope
@@ -148,6 +160,11 @@ enum ClientRemote {
     precondition(predicate())
 }
 ''' + host_model + r'''
+    static func expireGit() {
+        guard let cached = recentGit else { preconditionFailure("Expected primed Git cache") }
+        recentGit = RecentGit(peer: cached.peer, session: cached.session, access: cached.access,
+                              expires: .now, folders: cached.folders)
+    }
     func requestAccess(peerKey: String) async {}
     func watchForAccess(peerKey: String, name: String) {}
 }
@@ -214,6 +231,92 @@ enum ClientRemote {
     precondition(model.isAllowed != true && Bridge.remoteCalls == seed + 2,
                  "A queued edit refresh outlived a permission denial")
     print("Host directory recovery preserves successful quick reads, refreshes edits, and rejects stale or revoked results")
+}
+@MainActor func checkHostGitReopen() async {
+    let full = WorkspaceFolder(id: "git", git: GitStatus(files: ["tracked"]))
+    let quick = WorkspaceFolder(id: "git", gitStatusPending: true)
+    func open(_ peer: String = "host", quickRow: WorkspaceFolder = quick,
+              reuse: Bool = true, expectHit: Bool) async {
+        let first = Bridge.remoteCalls
+        let model = ClientHostWorkspacesModel()
+        let read = Task { await model.connect(peerKey: peer, name: "Host", reuseRecentGit: reuse) }
+        await until { Bridge.remoteCalls == first + 1 }
+        precondition(!Bridge.includeGitRequests[first] && model.folders.isEmpty, "Must read authorized directory first")
+        Bridge.folderResult(first, .success([quickRow]))
+        var expected = quickRow
+        expected.gitStatusPending = nil
+        expected.git = full.git
+        if expectHit {
+            await until { !model.isConnecting || Bridge.remoteCalls > first + 1 }
+            precondition(Bridge.remoteCalls == first + 1, "Warm reopen fetched Git again")
+        } else {
+            await until { Bridge.remoteCalls == first + 2 }
+            precondition(Bridge.includeGitRequests[first + 1] && model.folders == [quickRow])
+            Bridge.folderResult(first + 1, .success([expected]))
+        }
+        await read.value
+        precondition(model.folders == [expected] && Bridge.remoteCalls == first + (expectHit ? 1 : 2))
+    }
+    await open(expectHit: false)
+    await open(expectHit: true)
+    ClientHostWorkspacesModel.expireGit()
+    await open(expectHit: false)
+    await open(reuse: false, expectHit: false)
+    await open(quickRow: .init(id: "git", gitStatusPending: true, name: "renamed"), expectHit: false)
+    await open(quickRow: .init(id: "different", gitStatusPending: true), expectHit: false)
+    await open("another", expectHit: false)
+    WorkSessionContext.shared.generation += 1
+    await open("another", expectHit: false)
+    WorkAccessStore.shared.generation += 1
+    await open("another", expectHit: false)
+    Bridge.allowed = false
+    let denied = ClientHostWorkspacesModel()
+    await denied.connect(peerKey: "another", name: "Host", reuseRecentGit: true)
+    precondition(denied.folders.isEmpty && denied.isAllowed == false)
+    Bridge.allowed = true
+    await open("another", expectHit: false)
+
+    let slow = ClientHostWorkspacesModel()
+    let first = Bridge.remoteCalls
+    let previous = Task { await slow.connect(peerKey: "host", name: "Host") }
+    await until { Bridge.remoteCalls == first + 1 }
+    Bridge.folderResult(first, .success([quick]))
+    await until { Bridge.remoteCalls == first + 2 }
+    await open(reuse: false, expectHit: false)
+    let outdated = WorkspaceFolder(id: quick.id, git: GitStatus(files: ["outdated"]))
+    Bridge.folderResult(first + 1, .success([outdated]))
+    await previous.value
+    await open(expectHit: true)
+
+    let returning = ClientHostWorkspacesModel()
+    let warmIndex = Bridge.remoteCalls
+    let warming = Task { await returning.connect(peerKey: "host", name: "Host", reuseRecentGit: true) }
+    await until { Bridge.remoteCalls == warmIndex + 1 }
+    await returning.connect(peerKey: "host", name: "Host")
+    Bridge.folderResult(warmIndex, .success([quick]))
+    await until { Bridge.remoteCalls == warmIndex + 2 }
+    precondition(!Bridge.includeGitRequests[warmIndex + 1] && returning.folders.isEmpty)
+    Bridge.folderResult(warmIndex + 1, .success([quick]))
+    await until { Bridge.remoteCalls == warmIndex + 3 }
+    precondition(Bridge.includeGitRequests[warmIndex + 2], "Explicit pull must bypass the cached navigation read")
+    let refreshed = WorkspaceFolder(id: quick.id, git: GitStatus(files: ["fresh from pull"]))
+    Bridge.folderResult(warmIndex + 2, .success([refreshed]))
+    await warming.value
+    precondition(returning.folders == [refreshed])
+
+    let partial = ClientHostWorkspacesModel()
+    let detailIndex = Bridge.remoteCalls
+    ClientRemote.detailsUnavailable = true
+    let withFailures = Task { await partial.connect(peerKey: "host", name: "Host", reuseRecentGit: true) }
+    await until { Bridge.remoteCalls == detailIndex + 1 }
+    Bridge.folderResult(detailIndex, .success([quick]))
+    await until { !partial.isConnecting || Bridge.remoteCalls > detailIndex + 1 }
+    precondition(Bridge.remoteCalls == detailIndex + 1)
+    await withFailures.value
+    ClientRemote.detailsUnavailable = false
+    precondition(partial.folders == [refreshed] && partial.isAllowed == true &&
+                 partial.sessions.isEmpty && partial.recentChats.isEmpty)
+    print("Machine reopen uses fresh authorized rows, shares Git only for the same machine and session, and refreshes edits and access changes")
 }
 func account(_ name: String, telemetry: Int = 0) -> Account {
     .init(machines: [.init(publicIdentity: "host", label: name, machineID: "computer", telemetry: telemetry)])
@@ -282,6 +385,7 @@ func account(_ name: String, telemetry: Int = 0) -> Account {
         m.deactivate(); await m.refresh(account: account("wrong")); await m.reloadRemote(peerKey: "host")
         precondition(Bridge.identityCalls == 6 && Bridge.remoteCalls == 4)
         await checkHostDirectoryRecovery()
+        await checkHostGitReopen()
         print("Actual workspace refresh: 31 startup refreshes shared one identity read, 30 shared project reads, fresh retries and session fences")
     }
 }

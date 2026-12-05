@@ -212,7 +212,7 @@ struct ClientHostWorkspacesView: View {
                 await model.connect(peerKey: peerKey, name: hostName)
             }
         }
-        .task { await model.connect(peerKey: peerKey, name: hostName) }
+        .task { await model.connect(peerKey: peerKey, name: hostName, reuseRecentGit: true) }
         .task(id: model.reachedHost == false || model.isAllowed == false ? peerKey : nil) {
             guard model.reachedHost == false || model.isAllowed == false else { return }
             if let headless = try? await Bridge.peerHeadless(peerKey) {
@@ -372,30 +372,56 @@ final class ClientHostWorkspacesModel {
         isConnecting && folders.isEmpty && sessions.isEmpty && recentChats.isEmpty
     }
 
+    // Keep one machine's Git details across a quick back-and-reopen. The
+    // live permission check and lightweight folder list still run on each visit.
+    private struct RecentGit {
+        let peer: String
+        let session: UInt64
+        let access: UInt64
+        let expires: ContinuousClock.Instant
+        let folders: [WorkspaceFolder]
+
+        func matches(_ fresh: [WorkspaceFolder]) -> Bool {
+            guard folders.count == fresh.count else { return false }
+            return zip(folders, fresh).allSatisfy { cached, row in
+                guard row.gitStatusPending == true else { return cached == row }
+                var directoryRow = cached
+                directoryRow.git = nil
+                directoryRow.gitStatusPending = true
+                return directoryRow == row
+            }
+        }
+    }
+    private static var recentGit: RecentGit?
+    private static var latestGitRead = UUID()
+
     private var accessWatch: Task<Void, Never>?
     @ObservationIgnored private var needsWorkspaceRefresh = false
+    @ObservationIgnored private var mayReuseGit = false
     var activeTerminal: ClientTerminalSession?
     private let owner = WorkSessionContext.shared.scope
 
     private var isCurrent: Bool { owner != nil && owner == WorkSessionContext.shared.scope && !Task.isCancelled }
     private func requireCurrent() throws { if !isCurrent { throw CancellationError() } }
 
-    func connect(peerKey: String, name: String, refreshAfterChange: Bool = false) async {
+    func connect(peerKey: String, name: String, refreshAfterChange: Bool = false, reuseRecentGit: Bool = false) async {
         guard isCurrent else { return }
         if isConnecting {
-            if refreshAfterChange { needsWorkspaceRefresh = true }
+            if refreshAfterChange || (mayReuseGit && !reuseRecentGit) { needsWorkspaceRefresh = true }
             return
         }
         let generation = WorkSessionContext.shared.generation
         isConnecting = true
         defer { isConnecting = false }
+        mayReuseGit = reuseRecentGit && !refreshAfterChange
         repeat {
             needsWorkspaceRefresh = false
-            await loadDirectory(peerKey: peerKey, name: name, generation: generation)
+            await loadDirectory(peerKey: peerKey, name: name, generation: generation, reuseRecentGit: mayReuseGit)
+            mayReuseGit = false
         } while needsWorkspaceRefresh && isCurrent && WorkSessionContext.shared.generation == generation
     }
 
-    private func loadDirectory(peerKey: String, name: String, generation: UInt64) async {
+    private func loadDirectory(peerKey: String, name: String, generation: UInt64, reuseRecentGit: Bool) async {
         func requireCurrentConnection() throws {
             guard isCurrent, WorkSessionContext.shared.generation == generation else { throw CancellationError() }
         }
@@ -403,6 +429,9 @@ final class ClientHostWorkspacesModel {
         accessWatch?.cancel()
         accessWatch = nil
         errorMessage = nil
+        let read = UUID()
+        Self.latestGitRead = read
+        if !reuseRecentGit, Self.recentGit?.peer == peerKey { Self.recentGit = nil }
         var publishedQuickDirectory = false
         do {
             let peer = try await Bridge.pair(key: peerKey, label: name, address: "")
@@ -417,6 +446,7 @@ final class ClientHostWorkspacesModel {
             isAllowed = allowed
             reachedHost = true
             guard allowed else {
+                if Self.recentGit?.peer == peerKey { Self.recentGit = nil }
                 needsWorkspaceRefresh = false
                 folders = []
                 sessions = []
@@ -430,16 +460,29 @@ final class ClientHostWorkspacesModel {
             }
             // Refresh a provisional directory through the quick path again.
             // An enrichment failure should leave a fresh, authorized list usable.
-            let includeGit = !folders.isEmpty && !folders.contains { $0.gitStatusPending == true }
+            let includeGit = !reuseRecentGit && !folders.isEmpty && !folders.contains { $0.gitStatusPending == true }
+            let access = WorkAccessStore.shared.generation
             async let loadedFolders = Bridge.remoteWorkspaces(peer: peer, includeGit: includeGit)
             async let loadedSessions = ClientRemote.ptyList(peer: peer.key)
             async let loadedChats = ClientRemote.recentChats(peer: peer.key)
             let freshFolders = try await loadedFolders
             try requireCurrentConnection()
             guard !needsWorkspaceRefresh else { return }
-            folders = freshFolders
-            timing?.mark("directory")
-            let needsGitStatus = freshFolders.contains { $0.gitStatusPending == true }
+            let pendingGit = freshFolders.contains { $0.gitStatusPending == true }
+            let needsGitStatus: Bool
+            if reuseRecentGit, pendingGit, let cached = Self.recentGit, cached.peer == peerKey,
+               cached.session == generation, cached.access == access, WorkAccessStore.shared.generation == access,
+               ContinuousClock.now < cached.expires, cached.matches(freshFolders) {
+                folders = cached.folders
+                needsGitStatus = false
+                timing?.mark("directory")
+                timing?.mark("git-cache")
+                timing?.mark("git-status")
+            } else {
+                needsGitStatus = pendingGit
+                folders = freshFolders
+                timing?.mark("directory")
+            }
             publishedQuickDirectory = needsGitStatus
             async let fullFolders: [WorkspaceFolder]? = needsGitStatus ? Bridge.remoteWorkspaces(peer: peer) : nil
             // Projects are usable as soon as their authorized directory is
@@ -457,6 +500,15 @@ final class ClientHostWorkspacesModel {
                 folders = enrichedFolders
                 timing?.mark("git-status")
             }
+            // Do not extend freshness on a hit. Bound retained file lists on
+            // machines with many projects or unusually large working trees.
+            if (needsGitStatus || includeGit), Self.latestGitRead == read,
+               access == WorkAccessStore.shared.generation, folders.count <= 128,
+               !folders.contains(where: { $0.gitStatusPending == true }),
+               folders.reduce(0, { $0 + ($1.git?.files.count ?? 0) }) <= 2048 {
+                Self.recentGit = RecentGit(peer: peerKey, session: generation, access: access,
+                                           expires: .now.advanced(by: .seconds(15)), folders: folders)
+            }
             await publishedName
         } catch {
             guard isCurrent, WorkSessionContext.shared.generation == generation else { return }
@@ -464,6 +516,7 @@ final class ClientHostWorkspacesModel {
             case is CancellationError:
                 return
             case BridgeError.core("workspace_not_allowed", _), BridgeError.core("not_approved", _):
+                if Self.recentGit?.peer == peerKey { Self.recentGit = nil }
                 needsWorkspaceRefresh = false
             default:
                 if publishedQuickDirectory {
