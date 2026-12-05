@@ -19,8 +19,8 @@ struct InsightsView: View {
     var accountIdentity: String = ""
     var onBackToHome: (() -> Void)?
 
-    private var localSession: UInt64? {
-        dashboardPaneActive && scope == .thisMachine ? WorkSessionContext.shared.generation : nil
+    private var localRequest: InsightsModel.SnapshotKey? {
+        dashboardPaneActive && scope == .thisMachine ? model.snapshotKey : nil
     }
 
     private var tabs: [(tab: InsightsModel.Tab, label: String, symbol: String)] {
@@ -99,8 +99,8 @@ struct InsightsView: View {
             }
         }
         .desktopPaneBackground()
-        .task(id: localSession) {
-            guard localSession != nil else { return }
+        .task(id: localRequest) {
+            guard localRequest != nil else { return }
             await model.load()
         }
         .overlay(alignment: .bottomTrailing) {

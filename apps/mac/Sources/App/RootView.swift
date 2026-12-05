@@ -736,8 +736,8 @@ struct RootView: View {
             .onReceive(NotificationCenter.default.publisher(for: .tokenstatDidSync)) { _ in
                 refreshAfterSync()
             }
-            .onReceive(NotificationCenter.default.publisher(for: .archiveDidChange)) { _ in
-                model.reload()
+            .onReceive(NotificationCenter.default.publisher(for: .archiveDidChange)) { change in
+                model.archiveDidChange(from: change.object as? InsightsModel)
             }
             .task(id: home.isArchiveReady) {
                 await BridgeLaunch.wait()
@@ -4191,7 +4191,7 @@ struct RootView: View {
 
     private func refreshAfterSync() {
         Task { await home.reloadAfterSync() }
-        model.reload()
+        model.archiveDidChange()
     }
 
     private func syncRouteToFront(_ front: WorkspaceSurface) {

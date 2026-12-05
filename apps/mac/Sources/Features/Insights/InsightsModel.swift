@@ -100,10 +100,11 @@ final class InsightsModel {
     private var actionGeneration = 0
     var errorMessage: String?
 
-    private struct SnapshotKey: Equatable {
+    struct SnapshotKey: Equatable {
         let query: Query
         let scope: WorkReference.Scope?
         let session: UInt64
+        let archiveRevision: UInt64
     }
 
     private struct SnapshotRead {
@@ -113,6 +114,7 @@ final class InsightsModel {
         var received: ContinuousClock.Instant?
     }
 
+    private var archiveRevision: UInt64 = 0
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var snapshotRead: SnapshotRead?
     @ObservationIgnored private var navigationSnapshot: (key: SnapshotKey, received: ContinuousClock.Instant)?
@@ -172,9 +174,16 @@ final class InsightsModel {
         loadTask = Task { await receiveSnapshot(read) }
     }
 
-    private var snapshotKey: SnapshotKey {
+    // The visible local pane observes this key. Hidden panes pick up the latest
+    // revision on entry without starting a report for every background scan.
+    func archiveDidChange(from source: InsightsModel? = nil) {
+        guard source !== self else { return }
+        archiveRevision &+= 1
+    }
+
+    var snapshotKey: SnapshotKey {
         let context = WorkSessionContext.shared
-        return SnapshotKey(query: query, scope: context.scope, session: context.generation)
+        return SnapshotKey(query: query, scope: context.scope, session: context.generation, archiveRevision: archiveRevision)
     }
 
     private func refresh() async {
@@ -258,8 +267,8 @@ final class InsightsModel {
             let report = try await Bridge.scan()
             showAction(L10n.text("apple.insightsmodel.scan_complete_added_0_new_events_from_1_fi.0eff738d", "\(report.eventsNew)", "\(report.filesRead)"))
             startCooldown(seconds: 10, clearing: \.scanCooldownUntil)
+            NotificationCenter.default.post(name: .archiveDidChange, object: self)
             await refresh()
-            NotificationCenter.default.post(name: .archiveDidChange, object: nil)
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -279,8 +288,8 @@ final class InsightsModel {
                 showAction(details.isEmpty ? L10n.text("apple.insightsmodel.remote_fetch_complete.2bfec637") : details)
                 startCooldown(seconds: 30, clearing: \.fetchCooldownUntil)
             }
+            NotificationCenter.default.post(name: .archiveDidChange, object: self)
             await refresh()
-            NotificationCenter.default.post(name: .archiveDidChange, object: nil)
         } catch {
             errorMessage = error.localizedDescription
         }

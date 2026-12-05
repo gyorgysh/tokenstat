@@ -112,12 +112,69 @@ struct InsightsSnapshot {
         await model.load()
         precondition(Bridge.calls == 8 && model.totals?.revision == 6, "The current scope must read a new snapshot")
 
+        await changesWhileHidden()
+        await scanAndFetchNotifications()
         await sharedReadDuringReentry()
         await responseWithoutVisibleReader()
         await retryAfterSharedFailure()
         await supersededRead(changesSession: false)
         await supersededRead(changesSession: true)
         print("Local Insights warm reuse, cancellation/re-entry, forced reload, query/scope/session invalidation and error retry passed")
+    }
+
+    private static func changesWhileHidden() async {
+        let model = InsightsModel()
+        let start = Bridge.calls
+        await model.load()
+        let oldKey = model.snapshotKey
+        Bridge.revision = 11
+        for _ in 0..<8 { model.archiveDidChange() }
+        await Task.yield()
+        precondition(model.snapshotKey != oldKey && Bridge.calls == start + 1,
+                     "Background scans should invalidate a hidden report without reading the archive")
+        await model.load()
+        precondition(model.totals?.revision == 11 && Bridge.calls == start + 2,
+                     "Re-entry after archive changes must read the current data even inside the freshness window")
+
+        Bridge.shouldPause = true
+        model.archiveDidChange()
+        Bridge.revision = 13
+        let obsolete = Task { await model.load() }
+        await wait { Bridge.pending[start + 3] != nil }
+        model.archiveDidChange()
+        Bridge.revision = 12
+        Bridge.finish(start + 3)
+        await obsolete.value
+        precondition(model.totals?.revision == 11)
+        Bridge.shouldPause = false
+        await model.load()
+        precondition(model.totals?.revision == 12 && Bridge.calls == start + 4)
+    }
+
+    private static func scanAndFetchNotifications() async {
+        let scanningWindow = InsightsModel()
+        let otherWindow = InsightsModel()
+        let firstKey = scanningWindow.snapshotKey
+        let otherKey = otherWindow.snapshotKey
+        let observer = NotificationCenter.default.addObserver(forName: .archiveDidChange, object: nil, queue: nil) { change in
+            MainActor.assumeIsolated {
+                let source = change.object as? InsightsModel
+                scanningWindow.archiveDidChange(from: source)
+                otherWindow.archiveDidChange(from: source)
+            }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        let start = Bridge.calls
+        await scanningWindow.scan()
+        precondition(scanningWindow.snapshotKey == firstKey && otherWindow.snapshotKey != otherKey)
+        await scanningWindow.load()
+        precondition(Bridge.calls == start + 1, "The scanning window read its archive twice")
+        let afterScan = otherWindow.snapshotKey
+        await scanningWindow.fetchRemotes()
+        precondition(scanningWindow.snapshotKey == firstKey && otherWindow.snapshotKey != afterScan)
+        await scanningWindow.load()
+        await otherWindow.load()
+        precondition(Bridge.calls == start + 3, "A fetch must refresh its own view once and invalidate other windows")
     }
 
     private static func sharedReadDuringReentry() async {
