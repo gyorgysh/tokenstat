@@ -20,8 +20,18 @@ enum SimulatorCommand {
         } onCancel: { job.cancel() }
     }
 
-    static func simctl(_ arguments: [String], timeout: TimeInterval = 20, input: Data? = nil) async throws -> Data {
-        _ = try await developerDirectory()
+    static func simctl(
+        _ arguments: [String],
+        timeout: TimeInterval = 20,
+        input: Data? = nil,
+        missingXcode: Error? = nil
+    ) async throws -> Data {
+        do {
+            _ = try await developerDirectory()
+        } catch {
+            try Task.checkCancellation()
+            throw missingXcode ?? error
+        }
         let value = try await run("/usr/bin/xcrun", ["simctl"] + arguments, timeout: timeout, input: input)
         guard value.status == 0 else {
             throw Failure(message: value.errors.trimmingCharacters(in: .whitespacesAndNewlines))

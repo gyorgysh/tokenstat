@@ -17,9 +17,10 @@ actor SimulatorInventory {
     private var readAt = Date.distantPast
     private var flight: Task<Snapshot, Never>?
     init(apple: @escaping Loader = {
-        do { _ = try await SimulatorCommand.developerDirectory() }
-        catch { throw SimulatorSetupIssue.missingXcode }
-        return try SimulatorDevice.appleInventory(await SimulatorCommand.simctl(["list", "devices", "available", "--json"]))
+        try SimulatorDevice.appleInventory(await SimulatorCommand.simctl(
+            ["list", "devices", "available", "--json"],
+            missingXcode: SimulatorSetupIssue.missingXcode
+        ))
     }, android: @escaping Loader = {
         guard let tools = AndroidSimulatorTools.installed() else { throw SimulatorSetupIssue.missingAndroidSDK }
         return try await tools.inventory()
