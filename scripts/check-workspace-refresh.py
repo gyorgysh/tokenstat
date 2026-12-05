@@ -52,6 +52,7 @@ enum BridgeError: LocalizedError {
         switch self { case .core(_, let message): return message }
     }
 }
+@MainActor enum ClientRefresh { static func pull(_ key: String, work: () async -> Void) async { await work() } }
 struct ClientHostConnectionTiming {
     static func make() -> Self? { nil }
     func mark(_ stage: String) {}
@@ -316,6 +317,28 @@ enum ClientDeviceName {
     ClientRemote.detailsUnavailable = false
     precondition(partial.folders == [refreshed] && partial.isAllowed == true &&
                  partial.sessions.isEmpty && partial.recentChats.isEmpty)
+    let pulled = ClientHostWorkspacesModel()
+    let onScreen = Bridge.remoteCalls
+    let nativeHandler = Task { await pulled.refreshFromPull(peerKey: "host", name: "Host") }
+    await until { Bridge.remoteCalls == onScreen + 1 }
+    nativeHandler.cancel()
+    let samePull = Task { await pulled.refreshFromPull(peerKey: "host", name: "Host") }
+    for _ in 0..<40 { await Task.yield() }
+    precondition(Bridge.remoteCalls == onScreen + 1)
+    Bridge.folderResult(onScreen, .success([quick]))
+    await until { Bridge.remoteCalls == onScreen + 2 }
+    Bridge.folderResult(onScreen + 1, .success([full]))
+    await nativeHandler.value
+    await samePull.value
+    precondition(pulled.folders == [full], "SwiftUI cancelling the gesture lost the user's authorized refresh")
+
+    let leaving = Bridge.remoteCalls
+    let abandoned = Task { await pulled.refreshFromPull(peerKey: "host", name: "Host") }
+    await until { Bridge.remoteCalls == leaving + 1 }
+    pulled.cancelPullRefresh()
+    Bridge.folders(leaving, "disappeared")
+    await abandoned.value
+    precondition(pulled.folders == [full], "A departed page published a cancelled refresh")
     print("Machine reopen uses fresh authorized rows, shares Git only for the same machine and session, and refreshes edits and access changes")
 }
 func account(_ name: String, telemetry: Int = 0) -> Account {

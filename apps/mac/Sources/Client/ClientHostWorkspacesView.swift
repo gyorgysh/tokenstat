@@ -207,11 +207,8 @@ struct ClientHostWorkspacesView: View {
         .navigationTitle(hostName)
         .searchable(text: $search, prompt: L10n.text("apple.clienthostworkspacesview.search_projects.9e079c7d"))
         .navigationBarTitleDisplayMode(.inline)
-        .refreshable {
-            await ClientRefresh.pull("host-\(peerKey)") {
-                await model.connect(peerKey: peerKey, name: hostName)
-            }
-        }
+        .refreshable { await model.refreshFromPull(peerKey: peerKey, name: hostName) }
+        .onDisappear { model.cancelPullRefresh() }
         .task { await model.connect(peerKey: peerKey, name: hostName, reuseRecentGit: true) }
         .task(id: model.reachedHost == false || model.isAllowed == false ? peerKey : nil) {
             guard model.reachedHost == false || model.isAllowed == false else { return }
@@ -398,11 +395,32 @@ final class ClientHostWorkspacesModel {
     private var accessWatch: Task<Void, Never>?
     @ObservationIgnored private var needsWorkspaceRefresh = false
     @ObservationIgnored private var mayReuseGit = false
+    @ObservationIgnored private var pullRefresh: Task<Void, Never>?
     var activeTerminal: ClientTerminalSession?
     private let owner = WorkSessionContext.shared.scope
 
     private var isCurrent: Bool { owner != nil && owner == WorkSessionContext.shared.scope && !Task.isCancelled }
     private func requireCurrent() throws { if !isCurrent { throw CancellationError() } }
+
+    // SwiftUI can cancel its refresh handler during the first bridge call as
+    // the page updates. Keep the user's refresh alive until they leave the page.
+    func refreshFromPull(peerKey: String, name: String) async {
+        guard isCurrent else { return }
+        if let pullRefresh { await pullRefresh.value; return }
+        let task = Task {
+            await ClientRefresh.pull("host-\(peerKey)") {
+                await self.connect(peerKey: peerKey, name: name)
+            }
+        }
+        pullRefresh = task
+        await task.value
+        if !task.isCancelled { pullRefresh = nil }
+    }
+
+    func cancelPullRefresh() {
+        pullRefresh?.cancel()
+        pullRefresh = nil
+    }
 
     func connect(peerKey: String, name: String, refreshAfterChange: Bool = false, reuseRecentGit: Bool = false) async {
         guard isCurrent else { return }
