@@ -14,6 +14,10 @@ struct InsightsView: View {
     var accountIdentity: String = ""
     var onBackToHome: (() -> Void)?
 
+    private var localSession: UInt64? {
+        scope == .thisMachine ? WorkSessionContext.shared.generation : nil
+    }
+
     private var tabs: [(tab: InsightsModel.Tab, label: String, symbol: String)] {
         InsightsModel.Tab.allCases.filter { tab in
             tab != .profiles || model.byProfile.contains { $0.key != AgentProfiles.system }
@@ -82,6 +86,10 @@ struct InsightsView: View {
             }
         }
         .desktopPaneBackground()
+        .task(id: localSession) {
+            guard localSession != nil else { return }
+            await model.load()
+        }
         .overlay(alignment: .bottomTrailing) {
             TransientToast(message: $model.actionMessage, severity: .success)
                 .padding(Theme.Space.l)
@@ -137,7 +145,7 @@ struct InsightsView: View {
     }
 
     private var isWarming: Bool {
-        model.isLoading && model.totals == nil && model.errorMessage == nil
+        model.totals == nil && model.isLoading && model.errorMessage == nil
     }
 
     private var placeholder: some View {

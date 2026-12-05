@@ -101,6 +101,10 @@ final class InsightsModel {
     var errorMessage: String?
 
     private var loadTask: Task<Void, Never>?
+    @ObservationIgnored private var navigationSnapshot: (
+        query: Query, scope: WorkReference.Scope?, session: UInt64, received: ContinuousClock.Instant
+    )?
+    private static let navigationFreshness: Duration = .seconds(15)
 
     private(set) var focusedDay: String?
 
@@ -134,6 +138,13 @@ final class InsightsModel {
     }()
 
     func load() async {
+        guard !Task.isCancelled else { return }
+        let context = WorkSessionContext.shared
+        if let snapshot = navigationSnapshot, errorMessage == nil,
+           snapshot.query == query, snapshot.scope == context.scope, snapshot.session == context.generation,
+           snapshot.received.duration(to: .now) < Self.navigationFreshness {
+            return
+        }
         await refresh()
     }
 
@@ -152,9 +163,16 @@ final class InsightsModel {
         defer { if generation == refreshGeneration { isLoading = false } }
 
         let q = query
+        let context = WorkSessionContext.shared
+        let scope = context.scope
+        let session = context.generation
+        func isCurrent() -> Bool {
+            !Task.isCancelled && generation == refreshGeneration && query == q
+                && scope == context.scope && session == context.generation
+        }
         do {
             let snapshot = try await Bridge.insightsSnapshot(q)
-            guard !Task.isCancelled, generation == refreshGeneration, query == q else { return }
+            guard isCurrent() else { return }
             self.info = snapshot.info
             self.totals = snapshot.totals
             self.daily = snapshot.daily
@@ -163,10 +181,8 @@ final class InsightsModel {
             self.bySource = snapshot.bySource
             self.bySession = snapshot.bySession
             self.byProfile = snapshot.byProfile ?? []
-            if tab == .profiles && !byProfile.contains(where: { $0.key != AgentProfiles.system }) { tab = .overview }
-            if byProfile.contains(where: { $0.key != AgentProfiles.system }) {
-                try? await AgentProfileCatalog.shared.refresh()
-            }
+            let hasProfiles = byProfile.contains { $0.key != AgentProfiles.system }
+            if tab == .profiles && !hasProfiles { tab = .overview }
             self.activeBlock = snapshot.activeBlock
             self.projectHarnesses = Self.buildProjectHarnesses(
                 projects: self.byProject,
@@ -175,10 +191,12 @@ final class InsightsModel {
             if let key = selected?.key {
                 selected = rows.first { $0.key == key }
             }
+            navigationSnapshot = (q, scope, session, .now)
+            if hasProfiles { try? await AgentProfileCatalog.shared.refresh() }
         } catch is CancellationError {
             return
         } catch {
-            guard !Task.isCancelled, generation == refreshGeneration, query == q else { return }
+            guard isCurrent() else { return }
             errorMessage = error.localizedDescription
         }
     }

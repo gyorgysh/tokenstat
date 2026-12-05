@@ -689,10 +689,6 @@ struct RootView: View {
 
     private var liveSession: some View {
         sizedWindow
-            .task(id: route) {
-                guard route.isGlobal(.insights) else { return }
-                await model.load()
-            }
             #if os(macOS)
             .background {
                 SidebarChatPrewarm(chat: chat, workspaces: workspaces, folders: workspaces.folders,
