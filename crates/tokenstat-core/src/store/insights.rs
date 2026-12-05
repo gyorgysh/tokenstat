@@ -149,7 +149,7 @@ impl Bucket {
                 missing.push((sum.rank, &model.name));
             }
         }
-        missing.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        missing.sort_unstable_by_key(|(rank, _)| std::cmp::Reverse(*rank));
         // SQLite leaves ties between equally ranked models unspecified. Let
         // its existing report preserve that order when two names are visible.
         if missing
