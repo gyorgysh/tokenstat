@@ -162,6 +162,45 @@ private struct ChatConversationOverview: View {
     }
 }
 
+private struct ConversationComposer: View {
+    @Bindable var model: ChatModel
+    let chat: ChatConversation
+    let workspaceName: String?
+    @Binding var selection: NSRange
+    let acceptsDrops: Bool
+    let onSubmit: (Bool) -> Void
+    let onDropProviders: ([NSItemProvider]) -> Bool
+    let onDropTargeted: (Bool) -> Void
+
+    var body: some View {
+        let sendsAsNote = model.sendsAsNote
+        ChatComposer(
+            model: model,
+            chat: chat,
+            draft: $model.draft,
+            selection: $selection,
+            attachments: model.attachments,
+            previews: model.attachmentPreviews,
+            running: model.busy,
+            sendsAsNote: sendsAsNote,
+            placeholder: model.isSharedSource ? L10n.text("common.teams.private_draft_placeholder") : sendsAsNote
+                ? (model.selected?.nativeSteer == true ? L10n.text("common.chat.steer_placeholder") : L10n.text("apple.chatview.add_a_note_for_the_next_step.4778177a"))
+                : (model.busy
+                    ? L10n.text("apple.chatview.send_after_this_turn.012fc8c3")
+                    : L10n.text("apple.chatview.ask_about_0.35c322e7", "\(workspaceName ?? L10n.text("apple.chatview.this_folder.9d6325c8"))")),
+            onSend: { onSubmit(false) },
+            onSendNow: { onSubmit(true) },
+            onStop: { Task { await model.stop() } },
+            onAttach: { item, owner in await model.attach(item, to: owner) },
+            onRemove: { model.removeAttachment($0) },
+            acceptsDrops: acceptsDrops,
+            onDropProviders: onDropProviders,
+            onDropTargeted: onDropTargeted
+        )
+        .equatable()
+    }
+}
+
 struct ChatView: View {
     @Bindable var model: ChatModel
     @State private var detail = ChatDetailPreference.shared
@@ -384,32 +423,13 @@ struct ChatView: View {
                     .padding(.horizontal, Theme.Space.l)
                     .padding(.bottom, Theme.Space.s)
                     .frame(maxWidth: .infinity)
-                ChatComposer(
-                    model: model,
-                    chat: chat,
-                    draft: $model.draft,
-                    selection: $draftSelection,
-                    attachments: model.attachments,
-                    previews: model.attachmentPreviews,
-                    running: model.busy,
-                    sendsAsNote: model.sendsAsNote,
-                    placeholder: model.isSharedSource ? L10n.text("common.teams.private_draft_placeholder") : model.sendsAsNote
-                        ? (model.selected?.nativeSteer == true ? L10n.text("common.chat.steer_placeholder") : L10n.text("apple.chatview.add_a_note_for_the_next_step.4778177a"))
-                        : (model.busy
-                            ? L10n.text("apple.chatview.send_after_this_turn.012fc8c3")
-                            : L10n.text("apple.chatview.ask_about_0.35c322e7", "\(workspaceName ?? L10n.text("apple.chatview.this_folder.9d6325c8"))")),
-                    onSend: { submit(from: chat) },
-                    onSendNow: { submit(from: chat, sendNow: true) },
-                    onStop: { Task { await model.stop() } },
-                    onAttach: { item, owner in await model.attach(item, to: owner) },
-                    onRemove: { model.removeAttachment($0) },
+                ConversationComposer(
+                    model: model, chat: chat, workspaceName: workspaceName, selection: $draftSelection,
                     acceptsDrops: showsDropTargets,
-                    onDropProviders: { providers in
-                        receive(providers)
-                    },
+                    onSubmit: { submit(from: chat, sendNow: $0) },
+                    onDropProviders: receive,
                     onDropTargeted: { composerDropTargeted = $0 }
                 )
-                .equatable()
             } else if model.isReady(for: workspaceID), model.chats.isEmpty {
                 empty
             } else {
