@@ -25,6 +25,7 @@ enum SidebarProjectsSort { case manual, recent, name }
 @main
 struct SidebarProjectsLayoutTests {
     static func main() {
+        heldFolderHistoryUsesCurrentConversations()
         let app = WorkspaceFolder(id: "app", name: "Appliqué")
         let server = WorkspaceFolder(id: "server", name: "Server", machineLabel: "München")
         let samples: [String: [ChatConversation]] = [
@@ -128,5 +129,23 @@ struct SidebarProjectsLayoutTests {
         precondition(layout("saved", limit: 1).page.entries.count == 1)
         chats.append(.init(id: "arrived", title: "Imported chat", updatedAtMs: activity, running: true))
         precondition(layout("saved", limit: 1).page.entries.first?.conversation.id == "arrived")
+    }
+    private static func heldFolderHistoryUsesCurrentConversations() {
+        let hold = SidebarChatOrderHold()
+        let first = ChatConversation(id: "first", title: "First", updatedAtMs: 1)
+        let second = ChatConversation(id: "second", title: "Second", updatedAtMs: 2)
+        let renamed = ChatConversation(id: first.id, title: "Renamed", updatedAtMs: 3, running: true)
+        let newer = ChatConversation(id: "new", title: "New", updatedAtMs: 4)
+        let alsoNew = ChatConversation(id: "other", title: "Other", updatedAtMs: 5)
+
+        hold.hold([first, second, first], in: "app")
+        hold.hold([second, first], in: "server")
+        let received = [alsoNew, second, renamed, first, newer]
+        precondition(hold.ordered(received, in: "app") == [renamed, first, second, alsoNew, newer])
+        precondition(hold.ordered([newer, second], in: "app") == [second, newer])
+        precondition(hold.ordered([renamed, second], in: "app") == [renamed, second])
+        hold.hold(nil, in: "app")
+        precondition(hold.ordered(received, in: "app") == received)
+        precondition(hold.ordered([renamed, second], in: "server") == [second, renamed])
     }
 }

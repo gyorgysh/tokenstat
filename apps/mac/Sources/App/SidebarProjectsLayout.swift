@@ -43,6 +43,34 @@ struct SidebarChatPage {
     let totalCount: Int
 }
 
+final class SidebarChatOrderHold {
+    private var ranks: [String: [String: Int]] = [:]
+
+    func hold(_ conversations: [ChatConversation]?, in folderID: String) {
+        ranks[folderID] = conversations.map { list in
+            Dictionary(list.indices.lazy.map { (list[$0].id, $0) },
+                       uniquingKeysWith: { first, _ in first })
+        }
+    }
+
+    func ordered(_ conversations: [ChatConversation], in folderID: String) -> [ChatConversation] {
+        guard let rank = ranks[folderID] else { return conversations }
+        var previous = -1
+        for conversation in conversations {
+            let position = rank[conversation.id] ?? Int.max
+            if position < previous {
+                // Sort indices so large conversation records stay in their original buffer.
+                return conversations.indices
+                    .map { (index: $0, rank: rank[conversations[$0].id] ?? Int.max) }
+                    .sorted { $0.rank < $1.rank }
+                    .map { conversations[$0.index] }
+            }
+            previous = position
+        }
+        return conversations
+    }
+}
+
 final class SidebarChatLayoutCache<Visibility: Equatable> {
     struct Layout {
         let page: SidebarChatPage

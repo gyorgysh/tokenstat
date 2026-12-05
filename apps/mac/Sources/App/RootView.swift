@@ -163,7 +163,7 @@ struct RootView: View {
     @State private var chatListLimit = SidebarProjectsLayout.chatPageSize
     @State private var sidebarChatLayout = SidebarChatLayoutCache<SidebarChatVisibility>()
     @State private var collapsedChatDays: Set<String> = []
-    @State private var chatOrderHold = ChatOrderHold()
+    @State private var chatOrderHold = SidebarChatOrderHold()
     @State private var lastSection: [String: WorkspaceSection] = [:]
     @State private var pins = PinnedWorkStore.shared
     @State private var savedWorkCatalog = DesktopSavedWorkCatalog()
@@ -3686,9 +3686,10 @@ struct RootView: View {
 
     @ViewBuilder
     private func chatHistoryList(for folder: WorkspaceFolder, conversations incoming: [ChatConversation]) -> some View {
-        let conversations = Self.holdingOrder(incoming, held: chatOrderHold.order[folder.id])
+        let conversations = chatOrderHold.ordered(incoming, in: folder.id)
         let expanded = expandedChatHistories.contains(folder.id)
-        let selectedIndex = conversations.firstIndex { $0.id == chat.selected?.id }
+        let selectedID = chat.selected?.id
+        let selectedIndex = selectedID.flatMap { id in conversations.firstIndex { $0.id == id } }
         let window = ChatHistoryWindow.visible(
             count: conversations.count, selected: selectedIndex, expanded: expanded
         )
@@ -3711,7 +3712,7 @@ struct RootView: View {
                     },
                     draft: chat.draftReference(for: conversation.id, in: folder.id),
                     runningSince: chat.turnStartedAt(for: conversation.id),
-                    isSelected: chat.selected?.id == conversation.id
+                    isSelected: selectedID == conversation.id
                         && !showingChatOverview
                         && route == .workspace(id: folder.id, section: .chat),
                     select: { openChat(conversation, in: folder) },
@@ -3758,28 +3759,16 @@ struct RootView: View {
             }
         }
         .onHover { inside in
-            chatOrderHold.order[folder.id] = inside ? conversations.map(\.id) : nil
+            chatOrderHold.hold(inside ? conversations : nil, in: folder.id)
         }
-        .onDisappear { chatOrderHold.order[folder.id] = nil }
-        .onChange(of: chat.selected?.id) { _, selectedID in
+        .onDisappear { chatOrderHold.hold(nil, in: folder.id) }
+        .onChange(of: selectedID) { _, selectedID in
             guard let selectedID,
                   let index = conversations.firstIndex(where: { $0.id == selectedID }),
                   index >= ChatHistoryWindow.collapsedLimit
             else { return }
             setHistoryExpanded(folder.id, true)
         }
-    }
-
-    final class ChatOrderHold {
-        var order: [String: [String]] = [:]
-    }
-
-    static func holdingOrder(_ list: [ChatConversation], held: [String]?) -> [ChatConversation] {
-        guard let held else { return list }
-        let rank = Dictionary(held.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
-        let known = list.filter { rank[$0.id] != nil }
-            .sorted { (rank[$0.id] ?? 0) < (rank[$1.id] ?? 0) }
-        return known + list.filter { rank[$0.id] == nil }
     }
 
     private func count(of section: WorkspaceSection, in folder: WorkspaceFolder) -> Int? {
