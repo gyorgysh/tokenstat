@@ -41,15 +41,19 @@ struct InsightsSnapshot {
     static var revision = 1
     static var shouldFail = false
     static var shouldPause = false
-    static var continuation: CheckedContinuation<Void, Never>?
+    static var pending: [Int: CheckedContinuation<Void, Never>] = [:]
 
     static func insightsSnapshot(_ query: Query) async throws -> InsightsSnapshot {
         calls += 1
+        let request = calls
         let revision = revision
-        if shouldPause { await withCheckedContinuation { continuation = $0 } }
+        let shouldFail = shouldFail
+        if shouldPause { await withCheckedContinuation { pending[request] = $0 } }
         if shouldFail { throw NSError(domain: "fixture", code: 1) }
         return InsightsSnapshot(totals: .init(revision: revision))
     }
+
+    static func finish(_ request: Int) { pending.removeValue(forKey: request)!.resume() }
 
     struct ScanResult { let eventsNew = 0; let filesRead = 0 }
     struct RemoteResult { let message: String? = nil; let failed = false; let vendor = ""; let skippedNoToken = false }
@@ -97,17 +101,115 @@ struct InsightsSnapshot {
         Bridge.revision = 5
         Bridge.shouldPause = true
         let old = Task { await model.load() }
-        await wait { Bridge.continuation != nil }
+        await wait { Bridge.pending[7] != nil }
         session.scope = "second"
         session.generation += 1
         Bridge.shouldPause = false
-        Bridge.continuation?.resume()
-        Bridge.continuation = nil
+        Bridge.finish(7)
         await old.value
         precondition(model.totals?.revision == 4, "The previous scope published a late result")
         Bridge.revision = 6
         await model.load()
         precondition(Bridge.calls == 8 && model.totals?.revision == 6, "The current scope must read a new snapshot")
-        print("Local Insights warm reuse, forced reload, query/scope/session invalidation and error retry passed")
+
+        await sharedReadDuringReentry()
+        await responseWithoutVisibleReader()
+        await retryAfterSharedFailure()
+        await supersededRead(changesSession: false)
+        await supersededRead(changesSession: true)
+        print("Local Insights warm reuse, cancellation/re-entry, forced reload, query/scope/session invalidation and error retry passed")
+    }
+
+    private static func sharedReadDuringReentry() async {
+        let model = InsightsModel()
+        let start = Bridge.calls
+        Bridge.revision = 20
+        Bridge.shouldPause = true
+        let original = Task { await model.load() }
+        await wait { Bridge.pending[start + 1] != nil }
+        original.cancel()
+
+        var entered = 0
+        let readers = (0..<24).map { _ in Task {
+            entered += 1
+            await model.load()
+        } }
+        await wait { entered == readers.count }
+        precondition(Bridge.calls == start + 1, "Re-entry queued another read before the first completed")
+        Bridge.finish(start + 1)
+        await original.value
+        for reader in readers { await reader.value }
+        await model.load()
+        precondition(model.totals?.revision == 20 && Bridge.calls == start + 1,
+                     "Live readers did not publish and reuse the shared snapshot")
+    }
+
+    private static func responseWithoutVisibleReader() async {
+        let model = InsightsModel()
+        let start = Bridge.calls
+        Bridge.revision = 21
+        let departed = Task { await model.load() }
+        await wait { Bridge.pending[start + 1] != nil }
+        departed.cancel()
+        Bridge.finish(start + 1)
+        await departed.value
+        precondition(model.totals == nil && !model.isLoading, "A canceled reader published after leaving Insights")
+
+        await model.load()
+        precondition(model.totals?.revision == 21 && Bridge.calls == start + 1,
+                     "Reopening Insights did not display the completed current snapshot")
+    }
+
+    private static func supersededRead(changesSession: Bool) async {
+        let model = InsightsModel()
+        let start = Bridge.calls
+        Bridge.revision = 30
+        Bridge.shouldFail = !changesSession
+        let previous = Task { await model.load() }
+        await wait { Bridge.pending[start + 1] != nil }
+        Bridge.revision = 31
+        Bridge.shouldFail = false
+        if changesSession {
+            WorkSessionContext.shared.generation += 1
+        } else {
+            model.reload()
+        }
+        let current = Task { await model.load() }
+        await wait { Bridge.pending[start + 2] != nil }
+        precondition(Bridge.calls == start + 2, "Re-entry failed to join the replacement read")
+
+        Bridge.finish(start + 1)
+        await previous.value
+        precondition(model.isLoading && model.errorMessage == nil, "A stale reply ended the current read")
+        Bridge.finish(start + 2)
+        await current.value
+        precondition(model.totals?.revision == 31 && !model.isLoading, "The current request did not finish")
+    }
+
+    private static func retryAfterSharedFailure() async {
+        let model = InsightsModel()
+        let start = Bridge.calls
+        Bridge.shouldFail = true
+        let first = Task { await model.load() }
+        await wait { Bridge.pending[start + 1] != nil }
+        var entered = false
+        let second = Task {
+            entered = true
+            await model.load()
+        }
+        await wait { entered }
+        Bridge.finish(start + 1)
+        await first.value
+        await second.value
+        precondition(model.errorMessage != nil && !model.isLoading && Bridge.calls == start + 1)
+
+        Bridge.shouldFail = false
+        Bridge.revision = 22
+        let retry = Task { await model.load() }
+        await wait { Bridge.pending[start + 2] != nil }
+        Bridge.finish(start + 2)
+        await retry.value
+        precondition(model.totals?.revision == 22 && model.errorMessage == nil,
+                     "A failed shared read blocked the next navigation request")
     }
 }

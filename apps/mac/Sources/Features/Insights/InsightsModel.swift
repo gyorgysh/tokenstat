@@ -100,10 +100,23 @@ final class InsightsModel {
     private var actionGeneration = 0
     var errorMessage: String?
 
-    private var loadTask: Task<Void, Never>?
-    @ObservationIgnored private var navigationSnapshot: (
-        query: Query, scope: WorkReference.Scope?, session: UInt64, received: ContinuousClock.Instant
-    )?
+    private struct SnapshotKey: Equatable {
+        let query: Query
+        let scope: WorkReference.Scope?
+        let session: UInt64
+    }
+
+    private struct SnapshotRead {
+        let key: SnapshotKey
+        let generation: UInt64
+        let task: Task<InsightsSnapshot, Error>
+        var received: ContinuousClock.Instant?
+    }
+
+    @ObservationIgnored private var loadTask: Task<Void, Never>?
+    @ObservationIgnored private var snapshotRead: SnapshotRead?
+    @ObservationIgnored private var navigationSnapshot: (key: SnapshotKey, received: ContinuousClock.Instant)?
+    @ObservationIgnored private var refreshGeneration: UInt64 = 0
     private static let navigationFreshness: Duration = .seconds(15)
 
     private(set) var focusedDay: String?
@@ -139,40 +152,74 @@ final class InsightsModel {
 
     func load() async {
         guard !Task.isCancelled else { return }
-        let context = WorkSessionContext.shared
-        if let snapshot = navigationSnapshot, errorMessage == nil,
-           snapshot.query == query, snapshot.scope == context.scope, snapshot.session == context.generation,
+        let key = snapshotKey
+        if let read = snapshotRead, read.key == key,
+           (read.received?.duration(to: .now) ?? .zero) < Self.navigationFreshness {
+            await receiveSnapshot(read)
+        } else if let snapshot = navigationSnapshot, snapshot.key == key, errorMessage == nil,
            snapshot.received.duration(to: .now) < Self.navigationFreshness {
             return
+        } else {
+            await receiveSnapshot(startSnapshotRead(for: key))
         }
-        await refresh()
     }
 
     func reload() {
         loadTask?.cancel()
-        loadTask = Task { await refresh() }
+        // Reserve the fresh read before a simultaneous view load can join the
+        // previous snapshot or start another request for this route.
+        let read = startSnapshotRead(for: snapshotKey)
+        loadTask = Task { await receiveSnapshot(read) }
     }
 
-    private var refreshGeneration: UInt64 = 0
+    private var snapshotKey: SnapshotKey {
+        let context = WorkSessionContext.shared
+        return SnapshotKey(query: query, scope: context.scope, session: context.generation)
+    }
 
     private func refresh() async {
+        guard !Task.isCancelled else { return }
+        await receiveSnapshot(startSnapshotRead(for: snapshotKey))
+    }
+
+    private func startSnapshotRead(for key: SnapshotKey) -> SnapshotRead {
+        snapshotRead?.task.cancel()
+        navigationSnapshot = nil
         refreshGeneration &+= 1
         let generation = refreshGeneration
-        isLoading = true
-        errorMessage = nil
-        defer { if generation == refreshGeneration { isLoading = false } }
+        // A SwiftUI task can disappear while the host is still processing its
+        // request. Keep the one read available to another view of this query.
+        let task = Task { [weak self] in
+            do {
+                try Task.checkCancellation()
+                guard self?.snapshotKey == key else { throw CancellationError() }
+                self?.isLoading = true
+                self?.errorMessage = nil
+                let snapshot = try await Bridge.insightsSnapshot(key.query)
+                try Task.checkCancellation()
+                guard let self, self.snapshotKey == key else { throw CancellationError() }
+                if self.snapshotRead?.generation == generation { self.snapshotRead?.received = .now }
+                return snapshot
+            } catch {
+                if self?.snapshotRead?.generation == generation { self?.snapshotRead = nil }
+                throw error
+            }
+        }
+        let read = SnapshotRead(key: key, generation: generation, task: task)
+        snapshotRead = read
+        return read
+    }
 
-        let q = query
-        let context = WorkSessionContext.shared
-        let scope = context.scope
-        let session = context.generation
+    private func receiveSnapshot(_ read: SnapshotRead) async {
+        defer { if read.generation == refreshGeneration, isLoading { isLoading = false } }
         func isCurrent() -> Bool {
-            !Task.isCancelled && generation == refreshGeneration && query == q
-                && scope == context.scope && session == context.generation
+            !Task.isCancelled && read.generation == refreshGeneration && read.key == snapshotKey
         }
         do {
-            let snapshot = try await Bridge.insightsSnapshot(q)
-            guard isCurrent() else { return }
+            let snapshot = try await read.task.value
+            guard isCurrent(), snapshotRead?.generation == read.generation,
+                  let received = snapshotRead?.received else { return }
+            snapshotRead = nil
             self.info = snapshot.info
             self.totals = snapshot.totals
             self.daily = snapshot.daily
@@ -191,13 +238,14 @@ final class InsightsModel {
             if let key = selected?.key {
                 selected = rows.first { $0.key == key }
             }
-            navigationSnapshot = (q, scope, session, .now)
+            navigationSnapshot = (read.key, received)
             if hasProfiles { try? await AgentProfileCatalog.shared.refresh() }
         } catch is CancellationError {
             return
         } catch {
             guard isCurrent() else { return }
-            errorMessage = error.localizedDescription
+            let message = error.localizedDescription
+            if errorMessage != message { errorMessage = message }
         }
     }
 
