@@ -83,9 +83,57 @@ private final class RejectPermissions: FileManager, @unchecked Sendable {
             _ = try helper(older, at: bundled)
             let newerBytes = try helper(newer, at: installed, padding: "# different size and date\n")
             try manager.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1)], ofItemAtPath: installed.path)
-            expect(try !HostAgentInstaller.replaceHelperIfNeeded(from: bundled, to: installed, fileManager: manager))
+            do {
+                _ = try HostAgentInstaller.replaceHelperIfNeeded(from: bundled, to: installed, fileManager: manager)
+                assertionFailure("An older bundle was allowed to manage the newer helper")
+            } catch HostAgentInstaller.InstallerError.newerHelper {}
             expect(try Data(contentsOf: installed) == newerBytes)
         }
+
+        // A helper writes here only if its --version process actually runs.
+        try manager.removeItem(at: marker)
+        let invocations = root.appendingPathComponent("version-invocations")
+        let probe = "#!/bin/sh\necho launch >> '\(invocations.path)'\nprintf 'tokenstat-hostd 1.2.3\\n'\n"
+        let same = Data((probe + "# A\n").utf8)
+        try same.write(to: bundled)
+        try same.write(to: installed)
+        try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bundled.path)
+        try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: installed.path)
+        let stamp = Date(timeIntervalSince1970: 12345)
+        try manager.setAttributes([.modificationDate: stamp], ofItemAtPath: installed.path)
+        expect(try !HostAgentInstaller.replaceHelperIfNeeded(from: bundled, to: installed, fileManager: manager))
+        assert(!manager.fileExists(atPath: invocations.path))
+        assert(!manager.fileExists(atPath: marker.path))
+
+        let changed = Data((probe + "# B\n").utf8)
+        try changed.write(to: bundled)
+        try manager.setAttributes([.modificationDate: stamp], ofItemAtPath: bundled.path)
+        expect(try HostAgentInstaller.replaceHelperIfNeeded(from: bundled, to: installed, fileManager: manager))
+        expect(try Data(contentsOf: installed) == changed)
+        assert(manager.fileExists(atPath: marker.path))
+        expect(try String(contentsOf: invocations, encoding: .utf8).split(separator: "\n").count == 2)
+        expect(try !HostAgentInstaller.replaceHelperIfNeeded(from: bundled, to: installed, fileManager: manager))
+        assert(manager.fileExists(atPath: marker.path))
+
+        // Change one byte past the comparison block boundary, preserving size
+        // and mtime. An edited APFS clone can still share most of its blocks.
+        let large = Data((probe + "exit 0\n#" + String(repeating: "a", count: 1_100_000) + "\n").utf8)
+        try large.write(to: bundled)
+        try manager.setAttributes([.modificationDate: stamp], ofItemAtPath: bundled.path)
+        let cloned = root.appendingPathComponent("clone")
+        if clonefile(bundled.path, cloned.path, 0) != 0 {
+            guard errno == ENOTSUP else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            try manager.copyItem(at: bundled, to: cloned)
+        }
+        expect(try !HostAgentInstaller.replaceHelperIfNeeded(from: bundled, to: cloned, fileManager: manager))
+        let handle = try FileHandle(forWritingTo: cloned)
+        try handle.seek(toOffset: UInt64(large.count - 2))
+        try handle.write(contentsOf: Data([0x62]))
+        try handle.close()
+        try manager.setAttributes([.modificationDate: stamp], ofItemAtPath: cloned.path)
+        expect(try HostAgentInstaller.replaceHelperIfNeeded(from: bundled, to: cloned, fileManager: manager))
+        expect(try Data(contentsOf: cloned) == large)
+        assert(manager.fileExists(atPath: HostAgentInstaller.restartMarker(for: cloned).path))
 
         let plist = root.appendingPathComponent("helper.plist")
         let values: [String: Any] = ["Label": "fixture", "KeepAlive": false]
@@ -97,7 +145,7 @@ private final class RejectPermissions: FileManager, @unchecked Sendable {
             assertionFailure("A failed plist write was accepted")
         } catch {}
         expect(try Data(contentsOf: plist) == saved)
-        print("Host helper: failed copies/permissions/markers/renames preserve existing files; replacement, retry marker, newer releases and plist failures passed")
+        print("Host helper replacement, version protection, timestamp changes, edited clones and durable restart markers passed")
     }
 
     @discardableResult private static func helper(_ version: String, at url: URL, padding: String = "") throws -> Data {

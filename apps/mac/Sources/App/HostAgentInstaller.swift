@@ -78,7 +78,7 @@ enum HostAgentInstaller {
     }
 
     private static func installAndStart(reconcilingPolicy: Bool) throws {
-        guard !hasNewerHelper else { throw InstallerError.newerHelper }
+        guard !runningProtocolIsNewer(patience: 5) else { throw InstallerError.newerHelper }
         let fileManager = FileManager.default
         let applicationSupport = try fileManager.url(
             for: .applicationSupportDirectory,
@@ -168,27 +168,21 @@ enum HostAgentInstaller {
     /// nothing at all in the ordinary case where the two already match: same
     /// bytes, same version, and launchd running the copy this app manages.
     static func refreshIfStale() {
-        guard !hasNewerHelper else { return }
         guard let bundled = bundledHelper, let installed = installedHelper else { return }
         let manager = FileManager.default
         guard manager.fileExists(atPath: installed.path) else { return }
-        if manager.fileExists(atPath: restartMarker(for: installed).path) {
-            try? installAndStart()
-            return
-        }
-        guard helpersDiffer(bundled, installed, manager: manager) else {
-            // Same binary, but launchd may still be running an old job
-            // definition that points somewhere else (an earlier install at
-            // another path). Reload so the daemon answering the socket is the
-            // one this app manages.
+        if !manager.fileExists(atPath: restartMarker(for: installed).path),
+           manager.isExecutableFile(atPath: installed.path),
+           haveSameContents(bundled, installed) {
+            // The matching loaded job needs no change, including when a
+            // newer protocol is serving the socket. An install checks that
+            // protocol before it alters launchd state.
             let service = "gui/\(getuid())/\(label)"
             if let printed = try? run("/bin/launchctl", ["print", service]),
                printed.contains(installed.path)
             {
                 return
             }
-            try? installAndStart()
-            return
         }
         try? installAndStart()
     }
@@ -224,10 +218,10 @@ enum HostAgentInstaller {
         to helper: URL,
         fileManager: FileManager
     ) throws -> Bool {
-        if fileManager.fileExists(atPath: helper.path),
-           !helpersDiffer(bundled, helper, manager: fileManager)
-        {
-            return false
+        switch compareHelpers(bundled, helper, manager: fileManager) {
+        case .identical: return false
+        case .installedNewer: throw InstallerError.newerHelper
+        case .replace: break
         }
         let staged = helper.deletingLastPathComponent()
             .appendingPathComponent(".tokenstat-hostd-\(UUID().uuidString)")
@@ -245,25 +239,55 @@ enum HostAgentInstaller {
         helper.appendingPathExtension("restart-required")
     }
 
-    private static func helpersDiffer(_ a: URL, _ b: URL, manager: FileManager) -> Bool {
-        let attributes: (URL) -> (Int, Date)? = { url in
-            guard let values = try? manager.attributesOfItem(atPath: url.path),
-                  let size = values[.size] as? Int,
-                  let modified = values[.modificationDate] as? Date
-            else { return nil }
-            return (size, modified)
-        }
-        guard let left = attributes(a), let right = attributes(b) else { return true }
-        let bundledVersion = version(of: a)
-        let installedVersion = version(of: b)
-        if isVersionNewer(installedVersion, than: bundledVersion) { return false }
-        if left.0 != right.0 || left.1 != right.1 { return true }
-        return isVersionNewer(bundledVersion, than: installedVersion)
+    private enum HelperComparison { case identical, installedNewer, replace }
+
+    private static func compareHelpers(_ bundled: URL, _ installed: URL, manager: FileManager) -> HelperComparison {
+        guard manager.isExecutableFile(atPath: installed.path),
+              manager.isExecutableFile(atPath: bundled.path) else { return .replace }
+        // File dates can change during packaging, and distinct builds can
+        // share their size, timestamp and reported version.
+        if haveSameContents(bundled, installed) { return .identical }
+        return isVersionNewer(version(of: installed), than: version(of: bundled)) ? .installedNewer : .replace
+    }
+
+    private static func haveSameContents(_ a: URL, _ b: URL) -> Bool {
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey, .fileContentIdentifierKey, .volumeUUIDStringKey]
+        // Fresh URLs avoid reusing Foundation resource values from before a
+        // staged helper was renamed into this path.
+        guard let left = try? URL(fileURLWithPath: a.path).resourceValues(forKeys: keys),
+              let right = try? URL(fileURLWithPath: b.path).resourceValues(forKeys: keys),
+              left.isRegularFile == true, right.isRegularFile == true,
+              let size = left.fileSize, size == right.fileSize else { return false }
+        // APFS pure clones on the same volume share a data-stream identifier.
+        if let id = left.fileContentIdentifier, id != 0, id == right.fileContentIdentifier,
+           let volume = left.volumeUUIDString, !volume.isEmpty, volume == right.volumeUUIDString { return true }
+
+        guard let first = try? FileHandle(forReadingFrom: a) else { return false }
+        defer { try? first.close() }
+        guard let second = try? FileHandle(forReadingFrom: b) else { return false }
+        defer { try? second.close() }
+        do {
+            // The bundle may be on another volume. Compare bounded blocks so
+            // the host does not have to fit into RAM twice.
+            let blockSize = 1 << 20
+            while true {
+                let lhs = try first.read(upToCount: blockSize)
+                let rhs = try second.read(upToCount: blockSize)
+                guard lhs == rhs else { return false }
+                if lhs?.isEmpty != false { return true }
+            }
+        } catch { return false }
     }
 
     private static var hasNewerHelper: Bool { hasNewerHelper(patience: 5) }
 
     private static func hasNewerHelper(patience: TimeInterval) -> Bool {
+        if runningProtocolIsNewer(patience: patience) { return true }
+        guard let bundled = bundledHelper, let installed = installedHelper else { return false }
+        return compareHelpers(bundled, installed, manager: .default) == .installedNewer
+    }
+
+    private static func runningProtocolIsNewer(patience: TimeInterval) -> Bool {
         let socketPath = identityDirectory.deletingLastPathComponent().appendingPathComponent("host.sock").path
         if let transport = SocketTransport.connecting(to: socketPath),
            let response = try? transport.call(method: "protocol", params: "{}", patience: patience),
@@ -274,8 +298,7 @@ enum HostAgentInstaller {
            let actual = Int(raw), let expected = Int(InProcessTransport.protocolVersion), actual > expected {
             return true
         }
-        guard let bundled = bundledHelper, let installed = installedHelper else { return false }
-        return isVersionNewer(version(of: installed), than: version(of: bundled))
+        return false
     }
 
     private static var cachedAlwaysOn: Bool?
