@@ -101,6 +101,7 @@ enum WorkReference { struct Scope: Equatable { let id: String } }
     var scope: WorkReference.Scope?
 }
 enum Section { case chat, files }
+struct BrowserPaneIdentity: Equatable { let workspaceID: String }
 enum Route: Equatable {
     case home, workspace(id: String, section: Section)
     var workspaceID: String? { if case .workspace(let id, _) = self { id } else { nil } }
@@ -132,6 +133,7 @@ enum L10n { static func text(_ key: String) -> String { key } }
     var desktopTurnReviews: [String: String] = [:]
     var desktopCommitReviews: [String: String] = [:]
     var workspaceBrowserURLs: [String: String] = [:]
+    var browserRetention = BrowserPaneRetention<BrowserPaneIdentity>()
     var desktopTerminalRequests: [String: DesktopTerminalIntent] = [:]
     var simulatorRequests: [String: String] = [:]
     func navigate(to value: Route) { route = value; navigation.append(value) }
@@ -218,6 +220,7 @@ with tempfile.TemporaryDirectory(prefix='tokenstat-desktop-navigation-') as temp
     subprocess.run(['swiftc', '-parse-as-library', '-swift-version', '5',
                     str(root / 'apps/mac/Sources/App/DesktopOpenRequest.swift'),
                     str(root / 'apps/mac/Sources/App/DesktopWorkbenchState.swift'),
+                    str(root / 'apps/mac/Sources/Features/Workspaces/BrowserPaneRetention.swift'),
                     str(folder / 'main.swift'), '-o', str(folder / 'check')], check=True)
     subprocess.run([str(folder / 'check')], check=True)
 
@@ -250,7 +253,7 @@ native = '\n'.join([
 private struct Surface: View {
     let probe: Probe
     var body: some View {
-        WebBrowser(allowsExternalNavigation: false, isSurfaceVisible: probe.visible,
+        WebBrowser(allowsExternalNavigation: false, isSurfaceVisible: probe.visible, isParked: false,
             url: nil, navigationGeneration: 0, historyItemToRestore: nil, command: .none, commandID: 0,
             onURLChange: { _, _ in true }, onRemoteNavigation: { _ in }, onLoadingChange: { _ in },
             onHistoryChange: { _, _ in }, onError: { _ in }, onLocalNavigation: nil,
@@ -285,6 +288,7 @@ private struct ResizeSurface: View {
 @Observable private final class NavigationProbe {
     var workspace = "first"
     var workbench = DesktopWorkbenchSession()
+    var browserURLs: [String: String] = [:]
 }
 private struct Folder: Identifiable { let id: String }
 private struct Folders { let folders = [Folder(id: "first"), Folder(id: "second")] }
@@ -307,21 +311,53 @@ private struct IdentityProbe: View {
         }
     }
 }
+private struct BrowserPaneIdentity: Hashable { let workspaceID: String }
+private struct PaneIdentitiesKey: EnvironmentKey {
+    static let defaultValue: PaneIdentities? = nil
+}
+private extension EnvironmentValues {
+    var testPaneIdentities: PaneIdentities? {
+        get { self[PaneIdentitiesKey.self] }
+        set { self[PaneIdentitiesKey.self] = newValue }
+    }
+}
+private struct ProjectBrowserView: View {
+    let workspaceID: String
+    let initialURL: String
+    let allowsExternalNavigation: Bool
+    let isSurfaceVisible: Bool
+    let isParked: Bool
+    let onURLChange: (String) -> Void
+    @Environment(\.testPaneIdentities) private var identities
+    var body: some View {
+        if let identities { IdentityProbe(tool: .browser, workspace: workspaceID, identities: identities) }
+    }
+}
 private struct NavigationSurface: View {
     let probe: NavigationProbe
     let identities: PaneIdentities
     let workspaces = Folders()
-    var chatFolder: String? { probe.workspace }
     var desktopWorkbench: DesktopWorkbenchSession { probe.workbench }
+    var state: DesktopWorkbenchState { probe.workbench.state(in: probe.workspace) }
     var showsWorkspaceCompanion: Bool { probe.workbench.isPresented }
-    var body: some View { workspaceCompanionPane }
+    var showsWorkspaceBrowser: Bool { showsWorkspaceCompanion && state.selected == .browser }
+    var supportsWorkspaceBrowser: Bool { true }
+    var workbenchFolder: Folder? { workspaces.folders.first { $0.id == probe.workspace } }
+    var workspaceBrowserURLs: [String: String] {
+        get { probe.browserURLs }
+        nonmutating set { probe.browserURLs = newValue }
+    }
+    var body: some View {
+        let panes = state.tabs.contains(.browser) ? [BrowserPaneIdentity(workspaceID: probe.workspace)] : []
+        workspaceCompanionPane(browserPanes: panes).environment(\.testPaneIdentities, identities)
+    }
     func openWorkbench(_ tool: DesktopWorkbenchState.Tool, in workspace: String) { probe.workbench.open(tool, in: workspace) }
     func closeWorkbench(_ tool: DesktopWorkbenchState.Tool, in workspace: String) { probe.workbench.close(tool, in: workspace) }
     func hideWorkbench() { probe.workbench.hide() }
     func workbenchContent(_ tool: DesktopWorkbenchState.Tool, folder: Folder, active: Bool) -> some View {
         IdentityProbe(tool: tool, workspace: folder.id, identities: identities)
     }
-''' + declaration((root / 'apps/mac/Sources/App/RootView.swift').read_text(), '@ViewBuilder private var workspaceCompanionPane:') + r'''
+''' + declaration((root / 'apps/mac/Sources/App/RootView.swift').read_text(), 'private func workspaceCompanionPane(browserPanes:') + r'''
 }
 @main struct NativeCheck {
     @MainActor static func wait(_ condition: () -> Bool) async {
