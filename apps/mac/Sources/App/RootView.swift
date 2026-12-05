@@ -19,6 +19,16 @@ struct RootView: View {
         let session: UInt64
     }
 
+    private struct SidebarChatVisibility: Equatable {
+        let model: ObjectIdentifier
+        let session: UInt64
+        let scope: WorkReference.Scope?
+        let localHost: String?
+        let activeFolder: String?
+        let activePeer: String?
+        let occupiedDrafts: Set<String>
+    }
+
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var route: Route = .global(.home)
@@ -151,6 +161,7 @@ struct RootView: View {
     @State private var projectsDisplay = SidebarPreferences.shared.projectsDisplay
     @State private var projectsSort = SidebarPreferences.shared.projectsSort
     @State private var chatListLimit = SidebarProjectsLayout.chatPageSize
+    @State private var sidebarChatLayout = SidebarChatLayoutCache<SidebarChatVisibility>()
     @State private var collapsedChatDays: Set<String> = []
     @State private var chatOrderHold = ChatOrderHold()
     @State private var lastSection: [String: WorkspaceSection] = [:]
@@ -366,7 +377,7 @@ struct RootView: View {
         case "click":
             TranscriptProbe.shared.noteClick()
             let index = parts.count > 1 ? Int(parts[1]) ?? 0 : 0
-            let rows = visibleChatPage.entries
+            let rows = visibleChatLayout.page.entries
             guard rows.indices.contains(index) else { return }
             openChatEntry(rows[index])
         case "workspace":
@@ -734,6 +745,7 @@ struct RootView: View {
             #if os(macOS)
             .task(id: WorkSessionContext.shared.generation) {
                 let generation = WorkSessionContext.shared.generation
+                sidebarChatLayout.clear()
                 browserRetention.discard { $0.sessionGeneration != generation }
                 ssh.deactivate()
                 sshSessions.deactivate()
@@ -2521,20 +2533,25 @@ struct RootView: View {
         }
     }
 
-    private var visibleChatPage: SidebarChatPage {
-        SidebarProjectsLayout.chatPage(
+    private var visibleChatLayout: SidebarChatLayoutCache<SidebarChatVisibility>.Layout {
+        let owner = WorkSessionContext.shared
+        let visibility = SidebarChatVisibility(model: ObjectIdentifier(chat), session: owner.generation,
+            scope: owner.scope, localHost: owner.localHostIdentity, activeFolder: chat.folderID,
+            activePeer: chat.peer, occupiedDrafts: ChatDraftStore.shared.occupied)
+        return sidebarChatLayout.layout(
             folders: workspaces.folders,
             chats: { chat.sidebarChats(in: $0.id) },
             query: projectsFilter,
-            limit: chatListLimit
+            limit: chatListLimit, visibility: visibility, selectedID: chat.selected?.id
         ) { conversation, folder in
-            !chat.isUntouched(conversation, in: folder.id)
+            chat.isUnused(conversation, in: folder.id)
         }
     }
 
     @ViewBuilder
     private var projectsChatCentricList: some View {
-        let page = visibleChatPage
+        let layout = visibleChatLayout
+        let page = layout.page
         if page.entries.isEmpty {
             Text(projectsFilter.isEmpty
                  ? L10n.text("apple.rootview.no_chats_yet.269208e4")
@@ -2545,7 +2562,7 @@ struct RootView: View {
                 .padding(.vertical, 6)
         } else {
             LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(SidebarProjectsLayout.dayGroups(page.entries)) { group in
+                ForEach(layout.groups) { group in
                     let collapsed = collapsedChatDays.contains(group.id)
                     SidebarChatDayHeader(
                         title: chatDayTitle(group.day),
@@ -2594,8 +2611,7 @@ struct RootView: View {
 
     private func stepChatList(_ step: Int) -> Bool {
         guard projectsDisplay == .byChat, step == -1 || step == 1 else { return false }
-        let shown = visibleChatPage.entries
-        let rows = SidebarProjectsLayout.dayGroups(shown).flatMap { group in
+        let rows = visibleChatLayout.groups.flatMap { group in
             collapsedChatDays.contains(group.id) ? [] : group.entries
         }
         guard !rows.isEmpty else { return false }
@@ -2951,6 +2967,7 @@ struct RootView: View {
 
     private func setProjectsDisplay(_ display: SidebarProjectsDisplay) {
         projectsDisplay = display
+        if display != .byChat { sidebarChatLayout.clear() }
         SidebarPreferences.shared.projectsDisplay = display
     }
 
@@ -4143,9 +4160,9 @@ struct RootView: View {
     private func applyScope(from next: Route) {
         let previous = todo.scope
         let nextID = next.workspaceID
-        todo.scope = nextID
-        automations.scope = nextID
-        workflows.scope = nextID
+        if previous != nextID { todo.scope = nextID }
+        if automations.scope != nextID { automations.scope = nextID }
+        if workflows.scope != nextID { workflows.scope = nextID }
         if previous != nextID {
             todo.dropOutOfScopeSelection()
             automations.dropOutOfScopeSelection()

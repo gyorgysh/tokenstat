@@ -1379,7 +1379,7 @@ final class ChatModel {
               !conversation.running
         else { return false }
         guard let reference = draftReference(for: conversation.id, in: folderID) else { return true }
-        return ChatDraftStore.shared.draft(for: reference) == nil
+        return !ChatDraftStore.shared.hasDraft(for: reference)
     }
 
     func sidebarChats(in folderID: String) -> [ChatConversation] {

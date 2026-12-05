@@ -83,6 +83,50 @@ struct SidebarProjectsLayoutTests {
             precondition(actual.totalCount == reference.count)
             precondition(actual.entries == Array(reference.prefix(limit)))
         }
+        verifyCachedLayout()
         print("Sidebar chat paging tests passed.")
+    }
+
+    static func verifyCachedLayout() {
+        let folder = WorkspaceFolder(id: "app", name: "Project")
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let day = calendar.startOfDay(for: now)
+        let tomorrow = calendar.date(byAdding: .day, value: 1, to: day)!
+        let activity = Int64(now.timeIntervalSince1970 * 1000)
+        var chats = [ChatConversation(id: "saved", title: "Saved", updatedAtMs: activity),
+                     ChatConversation(id: "old", title: "Old", updatedAtMs: activity - 1),
+                     ChatConversation(id: "unused", title: "New chat", updatedAtMs: activity + 1)]
+        var hasDraft = false
+        var eligibilityReads = 0
+        let cache = SidebarChatLayoutCache<Bool>()
+        func layout(_ id: String?, query: String = "", limit: Int = 2, date: Date? = nil,
+                    context: Bool? = nil) -> SidebarChatLayoutCache<Bool>.Layout {
+            cache.layout(folders: [folder], chats: { _ in chats }, query: query, limit: limit,
+                         visibility: context ?? hasDraft, selectedID: id, now: date ?? now, calendar: calendar) { row, _ in
+                eligibilityReads += 1
+                return row.id == "unused" && !hasDraft
+            }
+        }
+
+        let first = layout("saved")
+        precondition(first.page.entries.map(\.conversation.id) == ["saved", "old"])
+        precondition(first.page.totalCount == 2 && eligibilityReads == 3 && first.groups.first?.day == .today)
+        let second = layout("old")
+        precondition(second.page.entries == first.page.entries && eligibilityReads == 3)
+        precondition(layout("old", date: tomorrow).groups.first?.day == .yesterday && eligibilityReads == 3)
+
+        let selectedUnused = layout("unused")
+        precondition(selectedUnused.page.entries.map(\.conversation.id) == ["unused", "saved"])
+        precondition(selectedUnused.page.totalCount == 3 && eligibilityReads == 6)
+        precondition(layout("saved").page.entries == first.page.entries && eligibilityReads == 9)
+        hasDraft = true
+        precondition(layout("saved").page.totalCount == 3 && eligibilityReads == 12)
+        precondition(layout("saved", context: false).page.totalCount == 3 && eligibilityReads == 15)
+        precondition(layout("saved", query: "New").page.entries.map(\.conversation.id) == ["unused"])
+        precondition(layout("saved", limit: 1).page.entries.count == 1)
+        chats.append(.init(id: "arrived", title: "Imported chat", updatedAtMs: activity, running: true))
+        precondition(layout("saved", limit: 1).page.entries.first?.conversation.id == "arrived")
     }
 }

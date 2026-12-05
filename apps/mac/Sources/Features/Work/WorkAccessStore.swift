@@ -7,6 +7,8 @@ final class WorkAccessStore {
     static let shared = WorkAccessStore()
     private(set) var generation: UInt64 = 0
     private let defaults: UserDefaults
+    @ObservationIgnored private var decoded: (data: Data, envelope: Envelope)?
+    @ObservationIgnored private var storageKey: (scope: WorkReference.Scope, value: String)?
     private struct Envelope: Codable {
         let version: Int
         let scope: WorkReference.Scope
@@ -36,15 +38,26 @@ final class WorkAccessStore {
     }
 
     private func envelope(_ scope: WorkReference.Scope) -> Envelope? {
-        guard let data = defaults.data(forKey: key(scope)), data.count <= 256 * 1024,
-              let value = try? JSONDecoder().decode(Envelope.self, from: data),
+        guard let data = defaults.data(forKey: key(scope)), data.count <= 256 * 1024 else {
+            decoded = nil
+            return nil
+        }
+        if let decoded, decoded.envelope.scope == scope, decoded.data == data {
+            return decoded.envelope
+        }
+        decoded = nil
+        guard let value = try? JSONDecoder().decode(Envelope.self, from: data),
               value.version == 1, value.scope == scope, value.hosts.count <= 256,
               value.hosts.keys.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 512 }) else { return nil }
+        decoded = (data, value)
         return value
     }
 
     private func key(_ scope: WorkReference.Scope) -> String {
-        "work.workspaceAccess.v1." + [scope.kind.rawValue, scope.origin, scope.identity]
+        if let storageKey, storageKey.scope == scope { return storageKey.value }
+        let value = "work.workspaceAccess.v1." + [scope.kind.rawValue, scope.origin, scope.identity]
             .map(WorkReferenceKey.encode).joined(separator: "|")
+        storageKey = (scope, value)
+        return value
     }
 }

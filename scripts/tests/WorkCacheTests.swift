@@ -41,24 +41,6 @@ import Foundation
         assert(WorkCache.matches("s9:2:42", maxSeq: 9, count: 2, nextOffset: 42))
         assert(!WorkCache.matches("s9:2:42", maxSeq: 10, count: 3, nextOffset: 43))
 
-        // The envelope carries the title, the revision and the page, and
-        // reads back what was written. A damaged envelope is an error rather
-        // than a copy with no title or no page.
-        let page: [String: Any] = [
-            "events": [["kind": "user", "text": "hello", "seq": 7]],
-            "nextOffset": 42, "hasEarlier": true,
-        ]
-        let payload = try! WorkCache.encode(title: "Weekend plans", revision: "s9:2:42", page: page)
-        assert(payload["title"] as? String == "Weekend plans")
-        assert(payload["revision"] as? String == "s9:2:42")
-        let revived = try! WorkCache.decode(payload)
-        assert(revived.title == "Weekend plans" && revived.revision == "s9:2:42")
-        assert((revived.page["events"] as? [[String: Any]])?.count == 1)
-        assert(revived.page["hasEarlier"] as? Bool == true)
-        assert((try? WorkCache.decode(["title": "x"])) == nil)
-        assert((try? WorkCache.decode(["title": "x", "savedAt": "not a date",
-                                        "revision": "s", "page": page])) == nil)
-
         // Keeping copies is on until it is turned off, and off stays off.
         let name = "WorkCacheTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: name)!
@@ -68,6 +50,6 @@ import Foundation
         settings.enabled = false
         assert(!WorkCacheSettings(defaults: defaults).enabled)
 
-        print("Work cache: scopes, record ids, revisions, envelopes and settings passed")
+        print("Work cache: scopes, record ids, revisions and settings passed")
     }
 }

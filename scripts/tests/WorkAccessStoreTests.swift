@@ -13,6 +13,17 @@ import Foundation
         store.record(true, scope: a, host: "host")
         assert(store.allowed(scope: a, host: "host") == true)
         assert(store.allowed(scope: b, host: "host") == nil)
+        let key = "work.workspaceAccess.v1.local||a"
+        let original = defaults.data(forKey: key)!
+        let external = WorkAccessStore(defaults: defaults)
+        external.record(false, scope: a, host: "host")
+        assert(store.allowed(scope: a, host: "host") == false)
+        defaults.set(Data("invalid".utf8), forKey: key)
+        assert(store.allowed(scope: a, host: "host") == nil)
+        defaults.removeObject(forKey: key)
+        assert(store.allowed(scope: a, host: "host") == nil)
+        defaults.set(original, forKey: key)
+        assert(store.allowed(scope: a, host: "host") == true)
         let generation = store.generation
         store.record(true, scope: a, host: "host")
         assert(store.generation == generation)

@@ -30,7 +30,7 @@ enum Theme {
 
         init(_ key: KeyPath<AppearanceColors, String>, _ light: UInt32, _ dark: UInt32, blackInOLED: Bool = false) {
             self.key = key
-            fallback = Color.adaptive(light: Theme.hex(light), dark: Theme.hex(dark))
+            fallback = Theme.adaptiveHex(light, dark)
             self.blackInOLED = blackInOLED
         }
 
@@ -50,7 +50,7 @@ enum Theme {
     private static let nestedSelectionColor = PaletteColor(\.selection, 0xE8E7F0, 0x26213D)
 
     static var accent: Color { accentColor.color }
-    static let brandAccent = Color.adaptive(light: hex(0x6A3DFF), dark: hex(0x8B5CF6))
+    static let brandAccent = adaptiveHex(0x6A3DFF, 0x8B5CF6)
     static var showsBrandColours: Bool { AppAppearance.shared.paletteID == "default" }
     static var secondary: Color { secondaryColor.color }
     static var background: Color { backgroundColor.color }
@@ -67,19 +67,22 @@ enum Theme {
     static var chatStartGround: Color {
         AppAppearance.shared.mode == .oled ? .black : chatStartGroundColor
     }
-    private static let chatStartGroundColor = Color.adaptive(light: hex(0xF2F1F7), dark: hex(0x050409))
+    private static let chatStartGroundColor = adaptiveHex(0xF2F1F7, 0x050409)
     static var border: Color {
         AppAppearance.shared.mode == .oled ? Color.white.opacity(0.06) : borderColor.color
     }
-    static let contentRim = Color.adaptive(light: Color.black.opacity(0.09), dark: Color.white.opacity(0.085))
+    static let contentRim = Color.adaptivePalette(
+        light: Color.black.opacity(0.09),
+        dark: Color.white.opacity(0.085)
+    )
     static var rowHighlight: Color { accentSoft }
-    static let controlSeat = Color.adaptive(
+    static let controlSeat = Color.adaptivePalette(
         light: Color.black.opacity(0.06),
         dark: Color.white.opacity(0.09)
     )
-    static let controlGlyph = Color.adaptive(light: hex(0x6B6876), dark: hex(0xA8A5B5))
+    static let controlGlyph = adaptiveHex(0x6B6876, 0xA8A5B5)
 
-    static let controlGlyphHover = Color.adaptive(light: hex(0x2A2831), dark: hex(0xE9E7F0))
+    static let controlGlyphHover = adaptiveHex(0x2A2831, 0xE9E7F0)
     static var rowSelected: Color { accent.opacity(0.18) }
     static var rowSelectedNested: Color { nestedSelectionColor.color }
 
@@ -90,14 +93,14 @@ enum Theme {
     static let danger = Color(red: 0xD6 / 255, green: 0x45 / 255, blue: 0x3F / 255)
 
     static var stateWorking: Color { accent }
-    static let stateIdle = Color.adaptive(light: hex(0x9A97A6), dark: hex(0x6E6A80))
+    static let stateIdle = adaptiveHex(0x9A97A6, 0x6E6A80)
 
-    static let diffAdded = Color.adaptive(light: hex(0x2E8B57), dark: hex(0x5FBF8B))
-    static let diffRemoved = Color.adaptive(light: hex(0xC2453F), dark: hex(0xE8827C))
+    static let diffAdded = adaptiveHex(0x2E8B57, 0x5FBF8B)
+    static let diffRemoved = adaptiveHex(0xC2453F, 0xE8827C)
 
-    static let pullOpen = Color.adaptive(light: hex(0x1A7F37), dark: hex(0x3FB950))
-    static let pullMerged = Color.adaptive(light: hex(0x8250DF), dark: hex(0xA371F7))
-    static let pullClosed = Color.adaptive(light: hex(0xCF222E), dark: hex(0xF85149))
+    static let pullOpen = adaptiveHex(0x1A7F37, 0x3FB950)
+    static let pullMerged = adaptiveHex(0x8250DF, 0xA371F7)
+    static let pullClosed = adaptiveHex(0xCF222E, 0xF85149)
 
     static var heat: [Color] {
         if AppAppearance.shared.paletteID != "default" || AppAppearance.shared.mode == .oled {
@@ -107,33 +110,41 @@ enum Theme {
     }
 
     private static let defaultHeat: [Color] = [
-        Color.adaptive(light: hex(0xECEAF2), dark: hex(0x191627)),
-        Color.adaptive(light: hex(0xD6C9FF), dark: hex(0x3B2A6B)),
-        Color.adaptive(light: hex(0xA98CFF), dark: hex(0x5F3FB8)),
-        Color.adaptive(light: hex(0x7C4DFF), dark: hex(0x8B5CF6)),
-        Color.adaptive(light: hex(0xC026D3), dark: hex(0xE879F9)),
+        adaptiveHex(0xECEAF2, 0x191627),
+        adaptiveHex(0xD6C9FF, 0x3B2A6B),
+        adaptiveHex(0xA98CFF, 0x5F3FB8),
+        adaptiveHex(0x7C4DFF, 0x8B5CF6),
+        adaptiveHex(0xC026D3, 0xE879F9),
     ]
+
+    private static let syntaxString = adaptiveHex(0x8F5C1E, 0xD8A657)
+    private static let syntaxNumber = adaptiveHex(0x1F6F5C, 0x7FD1B9)
+    private static let syntaxComment = adaptiveHex(0x8A8A93, 0x6B6B76)
+    private static let syntaxFunction = adaptiveHex(0x2D62C4, 0x89B4FA)
+    private static let syntaxAttribute = adaptiveHex(0x9A5CC4, 0xC79BF0)
+    private static let syntaxProperty = adaptiveHex(0x1F5F8F, 0x9CC5E0)
+    private static let syntaxMarkup = adaptiveHex(0x1F6F5C, 0x8FD6BE)
 
     static func syntax(_ kind: SyntaxKind) -> Color {
         switch kind {
         case .keyword:
             return accent
         case .string:
-            return Color.adaptive(light: hex(0x8F5C1E), dark: hex(0xD8A657))
+            return syntaxString
         case .number, .constant:
-            return Color.adaptive(light: hex(0x1F6F5C), dark: hex(0x7FD1B9))
+            return syntaxNumber
         case .comment:
-            return Color.adaptive(light: hex(0x8A8A93), dark: hex(0x6B6B76))
+            return syntaxComment
         case .type:
             return secondary
         case .function:
-            return Color.adaptive(light: hex(0x2D62C4), dark: hex(0x89B4FA))
+            return syntaxFunction
         case .attribute:
-            return Color.adaptive(light: hex(0x9A5CC4), dark: hex(0xC79BF0))
+            return syntaxAttribute
         case .property:
-            return Color.adaptive(light: hex(0x1F5F8F), dark: hex(0x9CC5E0))
+            return syntaxProperty
         case .markup:
-            return Color.adaptive(light: hex(0x1F6F5C), dark: hex(0x8FD6BE))
+            return syntaxMarkup
         case .variable, .operator, .punctuation, .unknown:
             return .primary
         }
@@ -144,6 +155,10 @@ enum Theme {
             light: Color.black.opacity(opacity * 0.35),
             dark: Color.black.opacity(opacity)
         )
+    }
+
+    private static func adaptiveHex(_ light: UInt32, _ dark: UInt32) -> Color {
+        Color.adaptivePalette(light: hex(light), dark: hex(dark))
     }
 
     private static func hex(_ value: UInt32) -> Color {
@@ -310,21 +325,33 @@ enum Theme {
 }
 
 extension Color {
+    #if os(macOS)
+    private typealias NativeColor = NSColor
+    #else
+    private typealias NativeColor = UIColor
+    #endif
+
     /// A colour that follows the system appearance.
-    ///
-    /// SwiftUI has no literal for this without an asset catalog, and the Xcode
-    /// project is generated, so a catalog would be one more thing to keep in
-    /// sync. Resolving through the platform colour type keeps light mode
-    /// working rather than committing the app to dark only.
+    /// Keep the source colours dynamic when resolving caller-provided styles.
     static func adaptive(light: Color, dark: Color) -> Color {
+        adaptive { NativeColor($0 ? dark : light) }
+    }
+
+    /// Reuse the platform colours for a long-lived pair of fixed palette values.
+    fileprivate static func adaptivePalette(light: Color, dark: Color) -> Color {
+        let lightColor = NativeColor(light)
+        let darkColor = NativeColor(dark)
+        return adaptive { $0 ? darkColor : lightColor }
+    }
+
+    private static func adaptive(_ resolve: @escaping @Sendable (Bool) -> NativeColor) -> Color {
         #if os(macOS)
         return Color(nsColor: NSColor(name: nil) { appearance in
-            let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-            return NSColor(isDark ? dark : light)
+            resolve(appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua)
         })
         #else
         return Color(uiColor: UIColor { traits in
-            UIColor(traits.userInterfaceStyle == .dark ? dark : light)
+            resolve(traits.userInterfaceStyle == .dark)
         })
         #endif
     }

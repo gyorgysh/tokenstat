@@ -26,7 +26,7 @@ struct CachePutResult: Decodable, Sendable {
     var repaired: Bool
 }
 
-struct CachedRecordPayload: Decodable, Sendable {
+struct CachedRecordPayload: Codable, Sendable {
     var sendRevision: UInt64?
     var backend: String?
     var title: String
@@ -36,6 +36,18 @@ struct CachedRecordPayload: Decodable, Sendable {
 
     enum CodingKeys: String, CodingKey { case backend, title, savedAt, revision, page, sendRevision }
 
+    func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encodeIfPresent(sendRevision, forKey: .sendRevision)
+        try values.encodeIfPresent(backend, forKey: .backend)
+        try values.encode(title, forKey: .title)
+        try values.encode(savedAt.ISO8601Format(), forKey: .savedAt)
+        try values.encode(revision, forKey: .revision)
+        try values.encode(page, forKey: .page)
+    }
+}
+
+extension CachedRecordPayload {
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         sendRevision = try values.decodeIfPresent(UInt64.self, forKey: .sendRevision)

@@ -29,14 +29,19 @@ enum WorkCacheKey {
     static func existingKey(for scope: String) -> [UInt8]? { keys[scope] }
     static func encoded(_ key: [UInt8]) -> String { Data(key).base64EncodedString() }
 }
+actor WorkCacheMutationQueue {
+    static let shared = WorkCacheMutationQueue()
+    func generation(scope: String) -> UInt64 { 7 }
+}
 enum Bridge {
     static var records: [String: (key: String, data: Data)] = [:]
     static var writes = 0
     static var reads = 0
-    static func cachePut(key: String, scope: String, id: String, kind: String,
-                         itemId: String, revision: String, payload: [String: Any]) async throws {
+    static func cachePutEncoded(key: String, scope: String, id: String, kind: String,
+                                itemId: String, revision: String, payload: Data, expectedGeneration: UInt64) async throws {
+        precondition(expectedGeneration == 7)
         writes += 1
-        records[scope + "/" + id] = (key, try JSONSerialization.data(withJSONObject: payload))
+        records[scope + "/" + id] = (key, payload)
     }
     struct Record {
         let scope: String; let id: String; let kind = "conversation"; let itemId: String
@@ -81,6 +86,13 @@ enum Bridge {
         assert(saved?.sendRevision == 17)
         assert(saved?.title == "My work" && saved?.backend == "codex")
         assert(saved?.page.events.first?.text == "Saved words" && saved?.page.hasEarlier == true)
+        let storedBytes = Bridge.records[WorkCache.scope(for: alice) + "/" + WorkCache.recordID(for: ref())!]!.data
+        let wire = try! JSONSerialization.jsonObject(with: storedBytes) as! [String: Any]
+        assert(wire["revision"] as? String == saved?.revision)
+        assert(ISO8601DateFormatter().date(from: wire["savedAt"] as! String) == saved?.savedAt)
+        let oldBytes = Data(#"{"title":"Earlier","revision":"s1:1:1","savedAt":"2024-04-09T04:22:08Z","page":{"events":[{"seq":1,"text":"旧"}],"nextOffset":1,"hasEarlier":true}}"#.utf8)
+        let legacy = try! JSONDecoder().decode(CachedRecordPayload.self, from: oldBytes)
+        assert(legacy.page.events.first?.text == "旧" && legacy.backend == nil && legacy.sendRevision == nil)
         let keysBefore = WorkCacheKey.keys.count
         let absentAccount = await store.savedConversation(for: ref(bob))
         assert(absentAccount == nil && WorkCacheKey.keys.count == keysBefore)

@@ -3,7 +3,7 @@
 import Foundation
 import CryptoKit
 
-/// The keys, revisions and envelopes that file saved work under. Pure
+/// The keys and revisions that file saved work under. Pure
 /// Foundation, so the standalone tests pin the contract without a bridge, a
 /// keychain or a daemon.
 ///
@@ -11,15 +11,6 @@ import CryptoKit
 /// on every machine under it: signing out removes one scope and takes exactly
 /// that account's copies with it. A record id names the machine, the folder
 /// and the conversation inside that scope.
-/// A sealed envelope as the reader sees it, before the page inside is
-/// re-decoded into the timeline type.
-struct WorkCachedEnvelope {
-    var title: String
-    var savedAt: Date
-    var revision: String
-    var page: [String: Any]
-}
-
 enum WorkCache {
     static func recordID(for reference: WorkReference) -> String? {
         guard let prefix = recordPrefix(reference.kind), let item = reference.itemID, !item.isEmpty,
@@ -75,31 +66,6 @@ enum WorkCache {
 
     static func matches(_ savedRevision: String, maxSeq: UInt64, count: Int, nextOffset: UInt64) -> Bool {
         savedRevision == revision(maxSeq: maxSeq, count: count, nextOffset: nextOffset)
-    }
-
-    static func encode(title: String, revision: String, page: [String: Any],
-                       at date: Date = Date()) throws -> [String: Any] {
-        let envelope: [String: Any] = [
-            "title": title,
-            "savedAt": ISO8601DateFormatter().string(from: date),
-            "revision": revision,
-            "page": page,
-        ]
-        let data = try JSONSerialization.data(withJSONObject: envelope)
-        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw WorkCacheError.encoding
-        }
-        return object
-    }
-
-    static func decode(_ payload: [String: Any]) throws -> WorkCachedEnvelope {
-        guard let title = payload["title"] as? String,
-              let savedAtString = payload["savedAt"] as? String,
-              let savedAt = ISO8601DateFormatter().date(from: savedAtString),
-              let revision = payload["revision"] as? String,
-              let page = payload["page"] as? [String: Any]
-        else { throw WorkCacheError.encoding }
-        return WorkCachedEnvelope(title: title, savedAt: savedAt, revision: revision, page: page)
     }
 }
 

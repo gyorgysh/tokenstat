@@ -27,24 +27,20 @@ final class WorkCacheStore {
     func saveConversation(reference: WorkReference, title: String, page: ChatEventPage, backend: String? = nil, sendRevision: UInt64? = nil) async {
         guard await WorkCacheAccess.canSave(reference), settings.saves(reference), reference.kind == .conversation,
               let recordID = WorkCache.recordID(for: reference),
-              let itemID = reference.itemID,
-              let key = await WorkCacheAccess.keyForSaving(reference),
-              let pageData = try? JSONEncoder().encode(page),
-              let pageObject = try? JSONSerialization.jsonObject(with: pageData) as? [String: Any]
-        else { return }
+              let itemID = reference.itemID else { return }
+        let scope = WorkCache.scope(for: reference.scope)
+        let generation = await WorkCacheMutationQueue.shared.generation(scope: scope)
+        guard let key = await WorkCacheAccess.keyForSaving(reference) else { return }
         let revision = WorkCache.revision(
-            maxSeq: page.events.compactMap(\.seq).max() ?? 0,
+            maxSeq: page.events.lazy.compactMap(\.seq).max() ?? 0,
             count: page.events.count, nextOffset: page.nextOffset
         )
-        guard var payload = try? WorkCache.encode(title: title, revision: revision, page: pageObject),
-              (try? WorkCache.decode(payload)) != nil
-        else { return }
-        if let backend { payload["backend"] = backend }
-        if let sendRevision { payload["sendRevision"] = sendRevision }
-        _ = try? await Bridge.cachePut(
-            key: key, scope: WorkCache.scope(for: reference.scope),
-            id: recordID, kind: "conversation", itemId: itemID,
-            revision: revision, payload: payload
+        let record = CachedRecordPayload(sendRevision: sendRevision, backend: backend, title: title,
+                                         savedAt: Date(), revision: revision, page: page)
+        guard let payload = try? JSONEncoder().encode(record) else { return }
+        _ = try? await Bridge.cachePutEncoded(
+            key: key, scope: scope, id: recordID, kind: "conversation", itemId: itemID,
+            revision: revision, payload: payload, expectedGeneration: generation
         )
     }
 

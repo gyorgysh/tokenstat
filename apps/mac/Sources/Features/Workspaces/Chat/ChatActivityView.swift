@@ -52,13 +52,24 @@ struct ChatActivityRead {
         return key
     }
 
+    private func entry(for owner: ChatActivityOwner, now: TimeInterval) -> Entry? {
+        guard !owner.saved, owner.reference != nil else { return nil }
+        let owner = key(owner)
+        return entries.last(where: {
+            $0.owner == owner
+                && now >= $0.storedAt && now - $0.storedAt < 30
+        })
+    }
+
     func inspection(for owner: ChatActivityOwner,
                     now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> ChatInspection? {
-        guard !owner.saved, owner.reference != nil else { return nil }
-        return entries.last(where: {
-            $0.owner == key(owner)
-                && now >= $0.storedAt && now - $0.storedAt < 30
-        })?.inspection
+        entry(for: owner, now: now)?.inspection
+    }
+
+    func idleRefreshDelay(for owner: ChatActivityOwner,
+                          now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> TimeInterval {
+        guard !owner.running, let entry = entry(for: owner, now: now) else { return 0 }
+        return max(0, 5 - (now - entry.storedAt))
     }
 
     func store(_ inspection: ChatInspection, for owner: ChatActivityOwner,
@@ -116,6 +127,10 @@ extension ChatModel {
             return
         }
         let peer = peer
+        let delay = ChatActivitySnapshots.shared.idleRefreshDelay(for: requested)
+        if delay > 0, !busy {
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+        }
         while !Task.isCancelled, activityOwner == requested, activityRead?.lease == lease, WorkCacheAccess.canRead(reference) {
             do {
                 let result = try await Bridge.chatInspection(id: id, peer: peer)

@@ -797,15 +797,15 @@ private struct MessageMarkdownContent: View {
                 needsRefresh = false
             }
         } else {
-            let parsed = MarkdownCache.blocks.value(for: markdown) {
-                var parser = MarkdownParser(markdown)
-                return parser.blocks()
-            }
             let key = "\(MarkdownCache.appearanceKey):\(cacheScope):\(style.rawValue):\(maximumCharacters):\(markdown)"
             self.liveSlot = ""
             needsRefresh = false
             cachedSegments = MarkdownCache.segments.value(for: key) {
-                Self.makeSegments(blocks: parsed, bodyFont: bodyFont, style: style,
+                let parsed = MarkdownCache.blocks.value(for: markdown) {
+                    var parser = MarkdownParser(markdown)
+                    return parser.blocks()
+                }
+                return Self.makeSegments(blocks: parsed, bodyFont: bodyFont, style: style,
                     maximumCharacters: maximumCharacters)
             }
         }

@@ -20,6 +20,11 @@ def declaration(signature):
 
 
 pieces = [r'''import Foundation
+// Keep snapshot age deterministic while the runner schedules other work.
+enum ProcessInfo {
+    struct Clock { let systemUptime: TimeInterval = 1000 }
+    static let processInfo = Clock()
+}
 struct WorkReference: Hashable { var scope = "account"; var itemID: String? = "chat" }
 struct Conversation { var backend = "codex"; var model: String? = "model"; var runRevision: UInt64? = 1; var running = true }
 enum BridgeError: Error { case core(String, String) }
@@ -171,6 +176,38 @@ pieces += [r'''
             precondition(snapshots.inspection(for: changed, now: 101) == nil,
                          "Inspector snapshot crossed its \(change) boundary")
         }
+        var idle = owner
+        idle.running = false
+        snapshots.store(report, for: idle, now: 100)
+        precondition(snapshots.idleRefreshDelay(for: idle, now: 101) == 4)
+        precondition(snapshots.idleRefreshDelay(for: idle, now: 105) == 0)
+        precondition(snapshots.idleRefreshDelay(for: idle, now: 99) == 0)
+        precondition(snapshots.idleRefreshDelay(for: owner, now: 101) == 0)
+        let idleModel = ChatModel()
+        idleModel.selected?.running = false
+        let idleTask = Task { await idleModel.watchActivity() }
+        let idleReply = await request()
+        idleReply.resume(returning: report)
+        await settle()
+        idleTask.cancel()
+        await idleTask.value
+        let count = Bridge.calls
+        for _ in 0..<12 {
+            idleModel.selectionGeneration += 1
+            let reopen = Task { await idleModel.watchActivity() }
+            while idleModel.activityRead?.owner != idleModel.activityOwner { await Task.yield() }
+            precondition(idleModel.currentActivityRead?.inspection != nil && !idleModel.inspectionIsLive)
+            precondition(Bridge.calls == count, "Returning to a recently inspected idle chat repeated its request")
+            reopen.cancel()
+            await reopen.value
+        }
+        idleModel.selected?.runRevision = 100
+        let revised = Task { await idleModel.watchActivity() }
+        let revisedReply = await request()
+        revisedReply.resume(returning: report)
+        await settle()
+        revised.cancel()
+        await revised.value
         let firstOwner = owner
         for index in 0..<9 {
             owner.reference?.itemID = "cached-\(index)"

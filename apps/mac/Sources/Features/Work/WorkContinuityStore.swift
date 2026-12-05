@@ -14,6 +14,7 @@ final class WorkContinuityStore {
         let openedAt: Date
     }
     private var cached: (data: Data, visits: [Visit])?
+    private var cachedPlace: (data: Data, place: WorkPlace)?
 
     private struct Envelope: Codable {
         let version: Int
@@ -56,24 +57,35 @@ final class WorkContinuityStore {
 
     func remove(scope: WorkReference.Scope) {
         write(read().filter { $0.reference.scope != scope })
-        if place()?.folder?.scope == scope { defaults.removeObject(forKey: placeKey) }
+        if place()?.folder?.scope == scope { forgetPlace() }
     }
 
-    func rememberPlace(_ place: WorkPlace) {
-        guard place.isWellFormed,
-              let data = try? JSONEncoder().encode(PlaceEnvelope(version: 1, place: place))
-        else { return }
+    func rememberPlace(_ next: WorkPlace) {
+        guard next.isWellFormed else { return }
+        if let previous = place(), previous.globalSection == next.globalSection,
+           previous.folder == next.folder, previous.folderSection == next.folderSection { return }
+        guard let data = try? JSONEncoder().encode(PlaceEnvelope(version: 1, place: next)) else { return }
         defaults.set(data, forKey: placeKey)
+        cachedPlace = data.count <= 32 * 1024 ? (data, next) : nil
     }
 
     func forgetPlace() {
+        cachedPlace = nil
         defaults.removeObject(forKey: placeKey)
     }
 
     func place() -> WorkPlace? {
-        guard let data = defaults.data(forKey: placeKey), data.count <= 32 * 1024,
-              let stored = try? JSONDecoder().decode(PlaceEnvelope.self, from: data),
-              stored.version == 1, stored.place.isWellFormed else { return nil }
+        guard let data = defaults.data(forKey: placeKey), data.count <= 32 * 1024 else {
+            cachedPlace = nil
+            return nil
+        }
+        if let cachedPlace, cachedPlace.data == data { return cachedPlace.place }
+        guard let stored = try? JSONDecoder().decode(PlaceEnvelope.self, from: data),
+              stored.version == 1, stored.place.isWellFormed else {
+            cachedPlace = nil
+            return nil
+        }
+        cachedPlace = (data, stored.place)
         return stored.place
     }
 

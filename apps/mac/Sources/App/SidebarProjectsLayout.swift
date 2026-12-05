@@ -43,9 +43,76 @@ struct SidebarChatPage {
     let totalCount: Int
 }
 
+final class SidebarChatLayoutCache<Visibility: Equatable> {
+    struct Layout {
+        let page: SidebarChatPage
+        let groups: [SidebarChatDayGroup]
+    }
+
+    private struct Inputs: Equatable {
+        let folders: [SidebarProjectsLayout.ChatFolder]
+        let query: String
+        let limit: Int
+        let locale: Locale
+        let visibility: Visibility
+    }
+
+    private struct CachedPage {
+        let inputs: Inputs
+        let unusedIDs: Set<String>
+        let includedUnusedID: String?
+        let page: SidebarChatPage
+    }
+
+    private var cachedPage: CachedPage?
+    private var cachedGroups: (day: Date, calendar: Calendar, groups: [SidebarChatDayGroup])?
+
+    func clear() {
+        cachedPage = nil
+        cachedGroups = nil
+    }
+
+    func layout(folders: [WorkspaceFolder], chats: (WorkspaceFolder) -> [ChatConversation],
+                query: String, limit: Int, visibility: Visibility, selectedID: String?,
+                now: Date = Date(), calendar: Calendar = .current,
+                isUnused: (ChatConversation, WorkspaceFolder) -> Bool) -> Layout {
+        let inputs = Inputs(folders: folders.map { .init(folder: $0, chats: chats($0)) },
+                            query: query, limit: limit, locale: .current, visibility: visibility)
+        let page: SidebarChatPage
+        if let cachedPage, cachedPage.inputs == inputs,
+           cachedPage.includedUnusedID == selectedID.flatMap({ cachedPage.unusedIDs.contains($0) ? $0 : nil }) {
+            page = cachedPage.page
+        } else {
+            // Selecting an ordinary conversation only changes row highlighting.
+            // Selecting an unused conversation can also make it eligible for the page.
+            var unusedIDs: Set<String> = []
+            page = SidebarProjectsLayout.chatPage(folders: inputs.folders, query: query, limit: limit) { chat, folder in
+                guard isUnused(chat, folder) else { return true }
+                unusedIDs.insert(chat.id)
+                return chat.id == selectedID
+            }
+            cachedPage = CachedPage(inputs: inputs, unusedIDs: unusedIDs,
+                                    includedUnusedID: selectedID.flatMap { unusedIDs.contains($0) ? $0 : nil }, page: page)
+            cachedGroups = nil
+        }
+        let day = calendar.startOfDay(for: now)
+        if let cachedGroups, cachedGroups.day == day, cachedGroups.calendar == calendar {
+            return Layout(page: page, groups: cachedGroups.groups)
+        }
+        let groups = SidebarProjectsLayout.dayGroups(page.entries, now: now, calendar: calendar)
+        cachedGroups = (day, calendar, groups)
+        return Layout(page: page, groups: groups)
+    }
+}
+
 /// Pure layout helpers for the Repositories sidebar. Kept free of SwiftUI so
 /// the filter, sort and view-mode rules can be checked without a window.
 enum SidebarProjectsLayout {
+    fileprivate struct ChatFolder: Equatable {
+        let folder: WorkspaceFolder
+        let chats: [ChatConversation]
+    }
+
     static func matches(_ query: String, folder: WorkspaceFolder, chats: [ChatConversation]) -> Bool {
         let needle = normalized(query)
         guard !needle.isEmpty else { return true }
@@ -101,11 +168,18 @@ enum SidebarProjectsLayout {
         limit: Int,
         eligible: (ChatConversation, WorkspaceFolder) -> Bool
     ) -> SidebarChatPage {
+        chatPage(folders: folders.map { ChatFolder(folder: $0, chats: chats($0)) },
+                 query: query, limit: limit, eligible: eligible)
+    }
+
+    fileprivate static func chatPage(folders: [ChatFolder], query: String, limit: Int,
+                                     eligible: (ChatConversation, WorkspaceFolder) -> Bool) -> SidebarChatPage {
         let needle = normalized(query)
         var page = RecentPage(limit: max(0, limit))
-        for folder in folders {
+        for input in folders {
+            let folder = input.folder
             let folderHit = !needle.isEmpty && folderMatches(needle, folder)
-            for conversation in chats(folder) {
+            for conversation in input.chats {
                 guard needle.isEmpty || folderHit || conversationMatches(needle, conversation),
                       eligible(conversation, folder) else { continue }
                 page.offer(conversation, in: folder)

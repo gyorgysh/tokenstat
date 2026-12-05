@@ -69,6 +69,16 @@ import Foundation
         // account that owns it, and never trusted when it is damaged.
         store.rememberPlace(local)
         assert(store.place()?.folder?.workspaceID == "local-folder")
+        let firstBytes = defaults.data(forKey: "work.place.v1")
+        var revisit = local
+        revisit.savedAt = local.savedAt.addingTimeInterval(60)
+        store.rememberPlace(revisit)
+        assert(defaults.data(forKey: "work.place.v1") == firstBytes)
+        let otherWindow = WorkContinuityStore(defaults: defaults)
+        otherWindow.rememberPlace(remote)
+        assert(store.place() == remote)
+        store.rememberPlace(revisit)
+        assert(store.place() == revisit, "a different saved destination must be replaced even when this store saw the route before")
         store.remove(scope: bob)
         assert(store.place() != nil)
         store.remove(scope: alice)
@@ -78,6 +88,11 @@ import Foundation
         assert(store.place() == nil)
         defaults.set(Data("corrupt".utf8), forKey: "work.place.v1")
         assert(store.place() == nil)
+        store.rememberPlace(revisit)
+        defaults.removeObject(forKey: "work.place.v1")
+        assert(store.place() == nil)
+        store.rememberPlace(revisit)
+        assert(store.place() == revisit, "an external reset must not suppress a replacement write")
 
         // One restoration per process: a second window is a new place to work.
         WorkPlaceLaunch.resetForTesting()
