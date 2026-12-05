@@ -687,11 +687,10 @@ struct ClientChatThread: View {
     @State private var follow = TranscriptFollowState()
     @State private var window = TranscriptWindow()
     @State private var measuredTail = TranscriptMeasuredTail()
+    @State private var exactRows = TranscriptExactRows()
     @State private var scrollAccess = ClientTranscriptScrollAccess()
     @State private var readingFrames = ClientTranscriptReadingFrames()
     @State private var rowMounts = TranscriptRowMounts()
-    @State private var transcriptRebuild = 0
-    @State private var lastTranscriptRebuild = Date.distantPast
     @State private var readingHold = ChatReadingHold()
     @State private var readingDelivery = TranscriptScrollDelivery()
     @State private var readerMoved = false
@@ -1720,7 +1719,7 @@ struct ClientChatThread: View {
         }
     }
 
-    private func transcriptRow(_ item: ChatDisplayItem, chat: ChatConversation, spinning: String?) -> some View {
+    private func transcriptRow(_ item: ChatDisplayItem, chat: ChatConversation, spinning: String?, live: Bool) -> some View {
         Group {
             if item.id == model.signInGateRowID, model.savedCopy == nil,
                let backend = model.backend(for: chat.backend) {
@@ -1749,7 +1748,7 @@ struct ClientChatThread: View {
                     },
                     openAttachment: open(_:data:),
                     faceSeed: model.faceSeed,
-                    isLive: !model.isShowingCachedTranscript && model.busy && item.id == model.transcriptItems.last?.id,
+                    isLive: live,
                     animatesRunning: !model.isShowingCachedTranscript && item.id == spinning,
                     expandsOutput: detail.level == .detailed,
                     compactTools: detail.level == .minimal,
@@ -1770,6 +1769,10 @@ struct ClientChatThread: View {
                 .equatable()
             }
         }
+    }
+
+    private func mountedTranscriptRow(_ item: ChatDisplayItem, chat: ChatConversation, spinning: String?, live: Bool) -> some View {
+        transcriptRow(item, chat: chat, spinning: spinning, live: live)
         .clientTranscriptRowFrame(
             item.id,
             watched: (!follow.scrolling || (follow.settling && !follow.pinned))
@@ -1778,18 +1781,21 @@ struct ClientChatThread: View {
         )
         .allowsHitTesting(!follow.scrolling)
         .transcriptRowMount(in: rowMounts, id: item.id, window: window)
+        .id(item.id)
     }
 
     private func transcript(_ chat: ChatConversation) -> some View {
         let rows = visibleItems
         let spinning = TranscriptFollow.spinningRow(rows)
         let split = measuredTail.split(rows, generation: model.selectionGeneration,
-                                      streaming: model.busy, docked: follow.pinned || follow.settling)
+                                      streaming: model.busy, docked: false)
         let reading = model.readingIdentity
+        let liveID = !model.isShowingCachedTranscript && model.busy && sliceOffset == 0 ? rows.last?.id : nil
         return ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: Theme.Space.m) {
-                    LazyVStack(alignment: .leading, spacing: Theme.Space.m) {
+                    let _ = exactRows.setRows(split.lazy, generation: model.selectionGeneration, reading: reading.reference)
+                    TranscriptExactHead(items: split.lazy, rows: exactRows) {
                         if hiddenAboveCount > 0 {
                             Button(L10n.text("apple.clientchatview.show_0_earlier_messages.2e5e4ab9", "\(hiddenAboveCount)"), .history) {
                                 revealEarlier()
@@ -1803,15 +1809,13 @@ struct ClientChatThread: View {
                                 window.requestArchivePage()
                             }
                         }
-                        ForEach(split.lazy) { item in
-                            transcriptRow(item, chat: chat, spinning: spinning)
-                        }
+                    } row: { item in
+                        mountedTranscriptRow(item, chat: chat, spinning: spinning, live: item.id == liveID)
+                    } measure: { item in
+                        transcriptRow(item, chat: chat, spinning: nil, live: false)
                     }
-                    // See the Mac transcript: a lazy stack that gave all its
-                    // rows away keeps the size it estimated for them.
-                    .id(split.lazy.isEmpty)
                     ForEach(split.measured) { item in
-                        transcriptRow(item, chat: chat, spinning: spinning)
+                        mountedTranscriptRow(item, chat: chat, spinning: spinning, live: item.id == liveID)
                     }
                     if sliceOffset == 0 {
                         if !model.isShowingCachedTranscript, let chat = model.selected {
@@ -1831,6 +1835,7 @@ struct ClientChatThread: View {
                     }
                 }
                 .coordinateSpace(name: TranscriptFollow.contentSpaceName)
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { [exactRows] in exactRows.noteWidth($0) }
                 .contentShape(Rectangle())
                 .allowsHitTesting(!model.isShowingCachedTranscript)
                 .environment(\.streamingWordsPaused, follow.showJump || sliceOffset > 0)
@@ -1850,16 +1855,10 @@ struct ClientChatThread: View {
                     }
                 }
             }
-            // A new scroll view, for `watchMountedRows` when moving the view
-            // did not make the lazy stack build again.
-            .id(transcriptRebuild)
             .transcriptOpensAtEnd()
             .chatDropSurface(enabled: acceptsDrops, isTargeted: $transcriptDropTargeted, receive: receive)
             .scrollDismissesKeyboard(.immediately)
             .clientHideScrollEdgeEffect(for: .bottom)
-            // Cover the build-up, do not hide the stack. Opacity 0 is how a
-            // lazy stack skipped measuring the last prompt until a later
-            // layout (leave and come back) forced the real height.
             .overlay {
                 Group {
                     if showsSkeleton {
@@ -1879,6 +1878,7 @@ struct ClientChatThread: View {
             .chatScrollMetrics { metrics in
                 guard isActive, follow.active else { return }
                 if scrollAccess.readerIsMoving {
+                    if #unavailable(iOS 18), window.isRestoringPage { window.release() }
                     if readingFrames.captureReady || !readerMoved {
                         readingFrames.cancelCapture()
                         stopHoldingViewport()
@@ -1895,11 +1895,13 @@ struct ClientChatThread: View {
                 follow.note(metrics)
                 window.followingEnd = (follow.pinned || follow.settling) && sliceOffset == 0
                 window.note(metrics)
+                exactRows.update(top: metrics.distanceFromTop - Theme.Space.m, viewport: metrics.viewportHeight)
             }
             .modifier(ClientTranscriptReadingGesture {
                 guard isActive, follow.active else { return }
                 readingFrames.cancelCapture()
                 stopHoldingViewport()
+                window.release()
                 readerMoved = true
             })
             .transcriptFollowBar {
@@ -1993,11 +1995,10 @@ struct ClientChatThread: View {
             #endif
             .onAppear {
                 follow.active = isActive
-                scrollAccess.installHistoryPlacement(on: window)
+                installHistoryPlacement()
                 follow.suppressed = !model.approvals.isEmpty
                 if follow.pinned, let id = model.approvals.first?.id { scrollTarget = "approval-\(id)" }
                 window.nearTopChanged = { measuringRows = $0 }
-                installRepin(proxy)
                 scrollAccess.refreshAttachment(retryVisibility: true)
                 guard isActive else { return }
                 if model.viewportContinuity.mark(generation: model.selectionGeneration) != nil {
@@ -2020,11 +2021,6 @@ struct ClientChatThread: View {
                 presentation: ChatPresentationIdentity(reading: model.readingIdentity, active: isActive),
                 attachment: scrollAccess.attachmentIdentity, sceneActive: scenePhase == .active,
                 vacancy: model.viewportContinuity.vacancy)) {
-                // A lazy stack does not know its own height until it has drawn
-                // the rows, so the first scroll to the end lands on estimates.
-                // Hold the end across the frames the real heights take to
-                // arrive: every one of those says the end is far below, and
-                // believing one is how a long chat opened in its middle.
                 guard !Task.isCancelled, isActive, follow.active, scenePhase == .active,
                       let attachment = scrollAccess.attachmentIdentity,
                       scrollAccess.matches(attachment) else {
@@ -2035,6 +2031,7 @@ struct ClientChatThread: View {
                 }
                 let generation = model.selectionGeneration
                 let reference = model.currentReference
+                installRepin(proxy)
                 let returning = PlacedViewport(reading: model.readingIdentity, attachment: attachment)
                 if viewportPlaced, placedViewport == returning,
                    model.viewportContinuity.mark(generation: generation) != nil {
@@ -2121,9 +2118,6 @@ struct ClientChatThread: View {
                     quiet = model.openingConversation ? 0 : quiet + 1
                     if follow.arrived, quiet >= 3 { return }
                 }
-            }
-            .task(id: "\(isActive)-\(scenePhase == .active)-\(model.selectionGeneration)") {
-                await watchMountedRows(proxy)
             }
             .task(id: settleMood) {
                 guard settleMood == .ok else { return }
@@ -2388,6 +2382,25 @@ struct ClientChatThread: View {
         }
     }
 
+    private func installHistoryPlacement() {
+        window.canRestore = { [weak scrollAccess] in
+            guard let scrollAccess else { return false }
+            return scrollAccess.isEligible && !scrollAccess.readerIsTouching
+        }
+        window.canPage = { [weak scrollAccess] in scrollAccess?.readerIsTouching != true }
+        window.restoreMeasured = { [weak scrollAccess] in scrollAccess?.nudge(by: $0) == true }
+        window.rowHeightNoted = { [exactRows] in exactRows.noteHeight($0, $1) }
+        window.prepareScroll = { [exactRows] in exactRows.ensureDrawn($0) }
+        exactRows.canShift = { [weak window] in
+            guard let window else { return false }
+            return !window.followingEnd && !window.isRestoringPage && window.canRestore?() == true
+        }
+        exactRows.shift = { [weak window] delta in
+            guard let window, window.restoreMeasured?(delta) == true else { return }
+            window.rowsAboveResized(by: delta)
+        }
+    }
+
     private func installRepin(_ proxy: ScrollViewProxy) {
         let state = follow
         let model = model
@@ -2404,72 +2417,6 @@ struct ClientChatThread: View {
     }
 
     private var canScrollToEnd: Bool { sliceOffset == 0 }
-
-    /// A lazy stack can be left holding none of its rows while the scroll
-    /// view sits at a real offset among them. Placement pins the end on
-    /// estimated heights, the estimates shrink as a long reply is measured
-    /// (or the keyboard resizes the viewport), and the stack drops the rows
-    /// it built without asking again which ones are on screen. On iPhone
-    /// that is a transcript of plain theme background, rows and Jump to
-    /// latest gone, until the person drags it or reopens the chat.
-    ///
-    /// A fling through a very long reply can leave it the same way.
-    ///
-    /// Pinning again does not help: the end sentinel sits outside the lazy
-    /// stack and a scroll to it builds nothing. Neither does a one-point
-    /// move. A screen-sized move does, so the view goes one screen away and
-    /// comes back: to the end for a following reader, to the same offset for
-    /// anyone else, which keeps their place. Bounded, so a chat that really
-    /// has nothing to build cannot keep moving the view.
-    private func watchMountedRows(_ proxy: ScrollViewProxy) async {
-        guard isActive, scenePhase == .active else { return }
-        var nudged = false
-        var rebuilds = 0
-        var consecutiveEmptySamples = 0
-        while !Task.isCancelled {
-            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
-            guard isActive, scenePhase == .active, follow.active else { continue }
-            let showsRows = rowMounts.showsRows(viewportHeight: window.viewportHeight)
-            if showsRows || visibleItems.isEmpty
-                || model.openingConversation || follow.settling || follow.scrolling || scrollAccess.readerIsTouching {
-                consecutiveEmptySamples = 0
-                if showsRows { nudged = false; rebuilds = 0 }
-                continue
-            }
-            consecutiveEmptySamples += 1
-            guard consecutiveEmptySamples >= 2, scrollAccess.isEligible else { continue }
-            consecutiveEmptySamples = 0
-            traceViewport("unmounted-repair")
-            if nudged {
-                guard rebuilds < 3, Date().timeIntervalSince(lastTranscriptRebuild) > 5 else { continue }
-                lastTranscriptRebuild = Date()
-                rebuilds += 1
-                nudged = false
-                traceViewport("unmounted-rebuild")
-                transcriptRebuild &+= 1
-                continue
-            }
-            nudged = true
-            guard let attachment = scrollAccess.attachmentIdentity,
-                  let originalOffset = scrollAccess.view?.contentOffset.y else { continue }
-            let following = follow.pinned || follow.atEnd
-            let screen = scrollAccess.viewportHeight
-            let step = scrollAccess.canMove(by: -screen) ? -screen : screen
-            follow.markDrivenInstant()
-            guard scrollAccess.nudge(by: step) else { continue }
-            try? await Task.sleep(for: .milliseconds(80))
-            guard !Task.isCancelled else { return }
-            guard isActive, scenePhase == .active, follow.active, scrollAccess.matches(attachment),
-                  !scrollAccess.readerIsTouching else { continue }
-            follow.markDrivenInstant()
-            if following && follow.pinned {
-                lastSilentPinAt = .distantPast
-                pinToLatest(proxy, animated: false)
-            } else {
-                scrollAccess.move(to: originalOffset)
-            }
-        }
-    }
 
     private func pinToLatest(_ proxy: ScrollViewProxy, animated: Bool) {
         guard isActive, follow.active, scenePhase == .active, scrollAccess.isEligible,
@@ -2688,11 +2635,27 @@ struct ClientChatThread: View {
         guard isActive, follow.active, scenePhase == .active, scrollAccess.isEligible,
               model.viewportContinuity.owns(generation: model.selectionGeneration, owner: presenceOwner) else { return }
         applySlice(TranscriptSlice.holding([id], in: model.transcriptItems, current: 0))
-        follow.markDrivenInstant()
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        withTransaction(transaction) {
-            proxy.scrollTo(id, anchor: point)
+        withDrawnTranscriptRow(id) {
+            follow.markDrivenInstant()
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { proxy.scrollTo(id, anchor: point) }
+        }
+    }
+
+    private func withDrawnTranscriptRow(_ id: String, _ action: @escaping () -> Void) {
+        let reading = model.readingIdentity
+        let head = measuredTail.split(visibleItems, generation: model.selectionGeneration,
+                                      streaming: model.busy, docked: false).lazy
+        exactRows.setRows(head, generation: model.selectionGeneration, reading: reading.reference)
+        if exactRows.ensureDrawn(id) {
+            action()
+        } else if let attachment = scrollAccess.attachmentIdentity {
+            DispatchQueue.main.async {
+                guard isActive, follow.active, reading == model.readingIdentity,
+                      scrollAccess.matches(attachment), !scrollAccess.readerIsTouching else { return }
+                action()
+            }
         }
     }
 
@@ -2706,6 +2669,14 @@ struct ClientChatThread: View {
         } else {
             showNewest()
         }
+        if id == TranscriptFollow.bottomID {
+            scrollTranscript(to: id, using: proxy, animated: animated)
+        } else {
+            withDrawnTranscriptRow(id) { scrollTranscript(to: id, using: proxy, animated: animated) }
+        }
+    }
+
+    private func scrollTranscript(to id: String, using proxy: ScrollViewProxy, animated: Bool) {
         let animate = animated && !reduceMotion
         #if DEBUG
         TranscriptProbe.shared.noteScroll(id == TranscriptFollow.bottomID ? "pin" : "row")
@@ -3062,45 +3033,13 @@ private final class ClientTranscriptScrollAccess {
         return (visible, native.minY - global.minY)
     }
 
-    var viewportHeight: CGFloat { view?.bounds.height ?? 0 }
-
-    func canMove(by distance: CGFloat) -> Bool {
-        guard let view else { return false }
-        let minimum = -view.adjustedContentInset.top
-        let maximum = max(minimum, view.contentSize.height - view.bounds.height + view.adjustedContentInset.bottom)
-        let target = view.contentOffset.y + distance
-        return target >= minimum && target <= maximum
-    }
-
-    func installHistoryPlacement(on window: TranscriptWindow) {
-        window.canRestore = { [weak self] in
-            guard let scroll = self?.view else { return true }
-            return !scroll.isTracking && !scroll.isDragging
-        }
-        window.canPage = { [weak self] in self?.readerIsTouching != true }
-        window.restoreMeasured = { [weak self] drift in
-            guard let self, self.isEligible, !self.readerIsTouching else { return false }
-            self.nudge(by: drift)
-            return true
-        }
-    }
-
-    /// Move the visible region by `distance`, clamped to the content. The
-    /// lazy stack inside measures which rows are on screen at the new place.
-    /// Never while a finger is on it.
-    @discardableResult
+    /// A layout correction must leave an active drag or deceleration alone.
     func nudge(by distance: CGFloat) -> Bool {
-        guard let view else { return false }
-        return move(to: view.contentOffset.y + distance)
-    }
-
-    @discardableResult
-    func move(to offsetY: CGFloat) -> Bool {
-        guard isEligible, let view, !view.isTracking, !view.isDragging, !view.isDecelerating else { return false }
+        guard isEligible, let view, !readerIsTouching else { return false }
         let offset = view.contentOffset
         let minimum = -view.adjustedContentInset.top
         let maximum = max(minimum, view.contentSize.height - view.bounds.height + view.adjustedContentInset.bottom)
-        let target = min(max(offsetY, minimum), maximum)
+        let target = min(max(offset.y + distance, minimum), maximum)
         guard abs(target - offset.y) >= 0.5 else { return false }
         view.setContentOffset(CGPoint(x: offset.x, y: target), animated: false)
         return true
@@ -3191,7 +3130,7 @@ private struct ClientTranscriptReadingGesture: ViewModifier {
     func body(content: Content) -> some View {
         if #available(iOS 18, *) {
             content.onScrollPhaseChange { _, phase in
-                if phase == .interacting || phase == .decelerating { moved() }
+                if phase == .interacting { moved() }
             }
         } else {
             content

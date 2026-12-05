@@ -634,9 +634,7 @@ struct ChatView: View {
         }
     }
 
-    /// The older rows in a lazy stack, which sizes the rows it has not built
-    /// by estimate. The iPhone's transcript, and the Mac's with
-    /// `debug.lazyHead` set.
+    /// The older rows for the `debug.lazyHead` fallback.
     private func lazyHead(_ rows: ArraySlice<ChatDisplayItem>, chat: ChatConversation,
                           spinning: String?, liveRowID: String?) -> some View {
         LazyVStack(alignment: .leading, spacing: Theme.Space.m) {
@@ -942,11 +940,11 @@ struct ChatView: View {
                 guard !Task.isCancelled, settleTaskID == ticket,
                       presentation.reading == model.readingIdentity else { return }
                 #if os(macOS)
-                if !openingReveal.revealed(Self.selectionKey(presentation)) {
+                if !Self.exactHead && !openingReveal.revealed(Self.selectionKey(presentation)) {
                     await warmLazyEstimates(proxy, ticket: ticket, presentation: presentation)
                 }
                 #endif
-                var previousBottomLayout: UInt64?
+                var previousBottomLayout = follow.exactlyAtEnd ? follow.layoutRevision : nil
                 var correctionPins = 0
                 for _ in 0..<Self.settleFrames {
                     try? await Task.sleep(for: .milliseconds(50))
@@ -2019,7 +2017,6 @@ final class TranscriptMeasuredTail {
     }
 }
 
-#if os(macOS)
 /// The older rows of a transcript, at their real heights.
 ///
 /// A lazy stack sizes every row it has not built with one guess, and the
@@ -2079,7 +2076,8 @@ final class TranscriptExactRows {
     private static let measuredMost = 40
 
     func setRows(_ items: ArraySlice<ChatDisplayItem>, generation: UInt64, reading: WorkReference? = nil) {
-        if generation != self.generation {
+        let changedReading = generation != self.generation || reading != self.reading
+        if changedReading {
             remember()
             self.generation = generation
             self.reading = reading
@@ -2089,11 +2087,17 @@ final class TranscriptExactRows {
             baseKnown = false
             stale = true
         }
+        let sameStorage = self.items.count == items.count && self.items.withUnsafeBufferPointer { previous in
+            items.withUnsafeBufferPointer { current in previous.baseAddress == current.baseAddress }
+        }
         self.items = items
-        if items.count != ids.count || items.first?.id != ids.first || items.last?.id != ids.last
-            || !zip(items, ids).allSatisfy({ $0.id == $1 }) {
+        if changedReading || !sameStorage && (items.count != ids.count || items.first?.id != ids.first
+            || items.last?.id != ids.last || !zip(items, ids).allSatisfy({ $0.id == $1 })) {
             ids = items.map(\.id)
             index = Dictionary(ids.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
+            if heights.count > TranscriptSlice.length * 2 {
+                heights = heights.filter { index[$0.key] != nil }
+            }
             recallHeights(items)
             sizes = items.map { heights[$0.id] ?? Self.estimatedHeight($0) }
             stale = true
@@ -2102,6 +2106,10 @@ final class TranscriptExactRows {
     }
 
     @ObservationIgnored private(set) var rowsVersion = 0
+
+    func rowsToMeasure() -> [ChatDisplayItem] {
+        measuring.compactMap { id in index[id].map { items[items.startIndex + $0] } }
+    }
 
     func noteWidth(_ width: CGFloat) {
         self.width = width
@@ -2320,7 +2328,7 @@ final class TranscriptExactRows {
     }
 }
 
-private struct TranscriptExactHead<Header: View, Row: View, Measure: View>: View {
+struct TranscriptExactHead<Header: View, Row: View, Measure: View>: View {
     let items: ArraySlice<ChatDisplayItem>
     let rows: TranscriptExactRows
     @ViewBuilder let header: () -> Header
@@ -2340,7 +2348,7 @@ private struct TranscriptExactHead<Header: View, Row: View, Measure: View>: View
             TranscriptExactSpace(rows: rows, above: false, version: rows.rowsVersion)
         }
         .background(alignment: .topLeading) {
-            TranscriptExactMeasuring(items: items, rows: rows, measure: measure)
+            TranscriptExactMeasuring(rows: rows, version: rows.rowsVersion, measure: measure)
         }
     }
 }
@@ -2380,21 +2388,18 @@ private struct TranscriptExactDrawn<Row: View>: View {
 }
 
 private struct TranscriptExactMeasuring<Measure: View>: View {
-    let items: ArraySlice<ChatDisplayItem>
     let rows: TranscriptExactRows
+    let version: Int
     let measure: (ChatDisplayItem) -> Measure
 
     var body: some View {
-        let wanted = Set(rows.measuring)
         VStack(alignment: .leading, spacing: 0) {
-            if !wanted.isEmpty {
-                ForEach(items.filter { wanted.contains($0.id) }) { item in
-                    measure(item)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                            rows.noteMeasured(item.id, height)
-                        }
-                }
+            ForEach(rows.rowsToMeasure()) { item in
+                measure(item)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                        rows.noteMeasured(item.id, height)
+                    }
             }
         }
         .hidden()
@@ -2402,4 +2407,3 @@ private struct TranscriptExactMeasuring<Measure: View>: View {
         .accessibilityHidden(true)
     }
 }
-#endif

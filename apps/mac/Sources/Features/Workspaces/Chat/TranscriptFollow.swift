@@ -120,8 +120,8 @@ enum TranscriptSlice {
     }
 
     static func items(_ items: [ChatDisplayItem], olderOffset: Int) -> [ChatDisplayItem] {
+        if items.count <= length { return items }
         let span = range(count: items.count, olderOffset: olderOffset)
-        guard !span.isEmpty else { return [] }
         return Array(items[span])
     }
 
@@ -1122,6 +1122,7 @@ final class TranscriptWindow {
     var viewportHeight: CGFloat = 0
     private var readerIsScrolling = false
     var isRestoringPage: Bool { held != nil }
+    func isHolding(_ id: String) -> Bool { held?.id == id }
     var distanceFromTop: CGFloat = .greatestFiniteMagnitude
     var rowFrames: [String: CGRect] = [:] {
         didSet {
@@ -1779,7 +1780,10 @@ extension View {
                 }
             }
             if window.prepareScroll?(anchor.id) == false {
-                DispatchQueue.main.async { scroll() }
+                DispatchQueue.main.async {
+                    guard window.active, window.isHolding(anchor.id), window.canRestore?() != false else { return }
+                    scroll()
+                }
             } else {
                 scroll()
             }

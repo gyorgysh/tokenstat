@@ -4,7 +4,7 @@ import Foundation
 
 @main enum ChatPagingTests {
     static func main() {
-        precondition(ChatPaging.openPageEvents == 3000)
+        precondition(ChatPaging.openPageEvents == 600)
         precondition(ChatPaging.pageEvents == 8000)
         precondition(ChatPaging.previewPageEvents == ChatPaging.openPageEvents)
         // The host has separate ceilings for opening and paging back.
