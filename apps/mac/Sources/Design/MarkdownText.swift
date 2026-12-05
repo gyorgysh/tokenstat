@@ -258,6 +258,7 @@ private struct MessageSegmentBuilder {
     private var out: [MessageSegment] = []
     private var wordCount = 0
     private var chain: [Text] = []
+    private var attributed = AttributedString()
     private var chainLength = 0
     private var chainLineBreaks = 0
     private var chainWordCount = 0
@@ -282,9 +283,8 @@ private struct MessageSegmentBuilder {
         streaming ? StreamingWordAttribute.text(value, next: &wordCount) : MarkdownLinks.text(value)
     }
 
-    private func gap() -> Text { Text("\n\n").font(bodyFont) }
-
     private mutating func flush() {
+        flushAttributed()
         guard !chain.isEmpty else { return }
         out.append(.text(MarkdownLinks.joined(chain[...]), hasLinks: chainHasLinks, wordCount: chainWordCount,
                          continues: chainContinues, length: chainLength))
@@ -294,15 +294,37 @@ private struct MessageSegmentBuilder {
         chainHasLinks = false
     }
 
-    private mutating func push(_ piece: Text, length: Int, lineBreaks: Int, separator: Text? = nil, links: Bool = false) {
-        let gapLines = separator == nil ? 2 : 1
-        if !chain.isEmpty, chainLength + length > maximumCharacters ||
+    private var hasPieces: Bool { !chain.isEmpty || !attributed.characters.isEmpty }
+
+    private mutating func flushAttributed() {
+        guard !attributed.characters.isEmpty else { return }
+        chain.append(Text(attributed))
+        attributed = AttributedString()
+    }
+
+    // A settled, unlinked stretch can share one styled Text value across all its paragraphs.
+    // Link hit regions and word-arrival attributes still use their individual SwiftUI Text values.
+    private static func styled(_ source: AttributedString, font: Font, color: Color? = nil) -> AttributedString {
+        var value = source
+        value.font = font
+        if let color { value.foregroundColor = color }
+        return value
+    }
+
+    private mutating func push(_ chunk: AttributedString, font: Font, listItem: MarkdownListItem? = nil, listContinuation: Bool = false) {
+        let length = chunk.characters.count
+        let lineBreaks = chunk.characters.lazy.filter(\.isNewline).count
+        let links = chunk.runs.contains { $0.link != nil }
+        let gapLines = listContinuation ? 1 : 2
+        if hasPieces, chainLength + length > maximumCharacters ||
             chainLineBreaks + gapLines + lineBreaks > MarkdownTextChunks.maximumLineBreaks {
             flush()
-            nextContinues = separator != nil
+            nextContinues = listContinuation
         }
-        if !chain.isEmpty {
-            chain.append(separator ?? gap())
+        if hasPieces {
+            let separator = listContinuation ? "\n" : "\n\n"
+            if streaming { chain.append(Text(separator).font(bodyFont)) }
+            else { attributed += Self.styled(AttributedString(separator), font: bodyFont) }
             chainLength += length + 2
             chainLineBreaks += gapLines + lineBreaks
         } else {
@@ -311,7 +333,21 @@ private struct MessageSegmentBuilder {
             chainContinues = nextContinues
             nextContinues = false
         }
-        chain.append(piece)
+        if streaming || links || length == 0 {
+            flushAttributed()
+            let piece: Text
+            if let listItem { piece = listRow(listItem, text: chunk) }
+            else { piece = prose(chunk).font(font) }
+            chain.append(piece)
+        } else {
+            if let listItem {
+                let indent = String(repeating: "  ", count: listItem.depth * 2)
+                attributed += Self.styled(AttributedString(indent), font: bodyFont)
+                let marker = listMarker(listItem)
+                attributed += Self.styled(AttributedString(marker.text), font: marker.font, color: Theme.accent)
+            }
+            attributed += Self.styled(chunk, font: font)
+        }
         chainWordCount = wordCount
         chainHasLinks = chainHasLinks || links
     }
@@ -320,23 +356,16 @@ private struct MessageSegmentBuilder {
         MarkdownTextChunks.split(MarkdownInline.attributed(text), maximum: maximumCharacters)
     }
 
+    private func listMarker(_ item: MarkdownListItem) -> (text: String, font: Font) {
+        if let checked = item.checked { return (checked ? "☑ " : "☐ ", bodyFont) }
+        if let ordinal = item.ordinal { return ("\(ordinal). ", Theme.numeric(11, weight: .semibold)) }
+        return ("• ", bodyFont)
+    }
+
     private mutating func listRow(_ item: MarkdownListItem, text: AttributedString) -> Text {
-        var row = Text(String(repeating: "  ", count: item.depth * 2))
-            .font(bodyFont)
-        if item.checked != nil {
-            row = row + Text(item.checked == true ? "☑ " : "☐ ")
-                .font(bodyFont)
-                .foregroundStyle(Theme.accent)
-        } else if let ordinal = item.ordinal {
-            row = row + Text("\(ordinal). ")
-                .font(Theme.numeric(11, weight: .semibold))
-                .foregroundStyle(Theme.accent)
-        } else {
-            row = row + Text("• ")
-                .font(bodyFont)
-                .foregroundStyle(Theme.accent)
-        }
-        return row + prose(text).font(bodyFont)
+        let indent = Text(String(repeating: "  ", count: item.depth * 2)).font(bodyFont)
+        let marker = listMarker(item)
+        return indent + Text(marker.text).font(marker.font).foregroundStyle(Theme.accent) + prose(text).font(bodyFont)
     }
 
     mutating func add(_ block: MarkdownBlock) {
@@ -344,35 +373,20 @@ private struct MessageSegmentBuilder {
         case let .heading(level, text):
             for chunk in chunks(text) {
                 push(
-                    prose(chunk).font(MessageMarkdownContent.headingFont(style: style, bodyFont: bodyFont, level: level)),
-                    length: chunk.characters.count, lineBreaks: chunk.characters.lazy.filter(\.isNewline).count,
-                    links: chunk.runs.contains { $0.link != nil }
+                    chunk, font: MessageMarkdownContent.headingFont(style: style, bodyFont: bodyFont, level: level)
                 )
             }
         case let .paragraph(text):
             for chunk in chunks(text) {
-                push(
-                    prose(chunk).font(bodyFont),
-                    length: chunk.characters.count, lineBreaks: chunk.characters.lazy.filter(\.isNewline).count,
-                    links: chunk.runs.contains { $0.link != nil }
-                )
+                push(chunk, font: bodyFont)
             }
         case let .list(items):
             for (index, item) in items.enumerated() {
                 let parsed = chunks(item.text)
                 let parts = parsed.isEmpty ? [AttributedString()] : parsed
                 for (part, chunk) in parts.enumerated() {
-                    let piece = (part == 0)
-                        ? listRow(item, text: chunk)
-                        : prose(chunk).font(bodyFont)
-                    push(
-                        piece,
-                        length: chunk.characters.count,
-                        lineBreaks: chunk.characters.lazy.filter(\.isNewline).count,
-                        separator: index == 0 && part == 0
-                            ? nil : Text("\n").font(bodyFont),
-                        links: chunk.runs.contains { $0.link != nil }
-                    )
+                    push(chunk, font: bodyFont, listItem: part == 0 ? item : nil,
+                         listContinuation: index != 0 || part != 0)
                 }
             }
         case .code, .table, .quote, .rule:
