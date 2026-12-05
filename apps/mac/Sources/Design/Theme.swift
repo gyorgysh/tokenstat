@@ -2011,29 +2011,15 @@ struct WidthReader<Content: View>: View {
     var body: some View {
         content(width)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                GeometryReader { proxy in
-                    Color.clear.preference(key: WidthKey.self, value: proxy.size.width)
-                }
-            )
-            .onPreferenceChange(WidthKey.self) { measured in
-                // A zero is not a width, it is a view that has not been laid
-                // out yet, and a lazy stack recycling its rows can produce one
-                // mid-scroll. Answering it means picking the narrow layout for
-                // a pane that is nothing of the sort, then picking the wide one
-                // back a frame later: two full rebuilds of whatever is inside,
-                // for a measurement that was never real.
-                guard measured > 0 else { return }
-                let next = quantised(measured, step: 4)
-                if width != next { width = next }
+            .onGeometryChange(for: CGFloat?.self) { proxy in
+                let measured = proxy.size.width
+                guard measured.isFinite, measured > 0 else { return nil }
+                return quantised(measured, step: 4)
+            } action: { measured in
+                // Preserve the last laid-out width during zero-size probes and lazy recycling.
+                guard let measured, width != measured else { return }
+                width = measured
             }
-    }
-}
-
-private struct WidthKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = max(value, nextValue())
     }
 }
 

@@ -4,10 +4,12 @@ import SwiftUI
 #if os(macOS)
 struct ChatLinkOpenSheet: View {
     let url: URL
-    let preferred: ChatBrowserPreferences.Destination
     let onOpen: (ChatBrowserPreferences.Destination, Bool) -> Void
     let onClose: () -> Void
+    @AppStorage(ChatBrowserPreferences.opensLinksKey) private var opensLinksInBrowser = true
     @State private var remember = false
+
+    private var preferred: ChatBrowserPreferences.Destination { opensLinksInBrowser ? .tokenstat : .system }
 
     var body: some View {
         ThemedSheet(title: L10n.text("apple.chatlinks.title"),

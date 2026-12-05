@@ -71,7 +71,6 @@ struct RootView: View {
     @State private var connectivity = ConnectivityModel()
     @State private var connection = ConnectionModel()
     @State private var isInspectorPresented = true
-    @AppStorage(ChatBrowserPreferences.opensLinksKey) private var opensChatLinksInBrowser = true
     @State private var pendingChatLink: PendingChatLink?
     // The three column widths are plain state, read once and written back on
     // change. As `@AppStorage` Doubles, every unrelated defaults write (a
@@ -614,8 +613,7 @@ struct RootView: View {
         }
         .sheet(item: $savedConversation) { DesktopSavedConversation(destination: $0) }
         .sheet(item: $pendingChatLink) { link in
-            ChatLinkOpenSheet(url: link.url, preferred: opensChatLinksInBrowser ? .tokenstat : .system,
-                              onOpen: { destination, remember in
+            ChatLinkOpenSheet(url: link.url, onOpen: { destination, remember in
                 pendingChatLink = nil
                 guard link.scope == WorkSessionContext.shared.scope else { return }
                 if remember { ChatBrowserPreferences.remember(destination) }
