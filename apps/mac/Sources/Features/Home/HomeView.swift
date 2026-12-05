@@ -102,10 +102,6 @@ struct HomeView: View {
         }
         .task(id: dashboardPaneActive) {
             guard dashboardPaneActive else { return }
-            #if os(macOS)
-            try? await AgentProfileCatalog.shared.refresh()
-            #endif
-            guard !Task.isCancelled else { return }
             await Self.waitForHost()
             guard !Task.isCancelled else { return }
             await model.setScope(savedScope)
@@ -170,7 +166,7 @@ struct HomeView: View {
             return L10n.text("apple.homeview.pin_a_folder_from_the_sidebar_or_a_convers.33c68474")
         case .machines where (account.account?.machines ?? []).isEmpty:
             return L10n.text("apple.homeview.appears_when_your_account_has_linked_devic.8a84c464")
-        case .limits where model.hasLoadedPlanLimits && panels.isEmpty && !limitsPending && model.planErrorMessage == nil:
+        case .limits where model.hasLoadedPlanLimits && model.planBySource.isEmpty && PlanLimits.visible(model.planLimits).isEmpty && !limitsPending && model.planErrorMessage == nil:
             return L10n.text("apple.homeview.appears_when_a_connected_plan_has_usage_to.fd5f5a3e")
         default: return nil
         }
@@ -254,8 +250,13 @@ struct HomeView: View {
 
     @ViewBuilder
     private func panels(width: CGFloat) -> some View {
+        let providers = PlanLimits.visible(model.planLimits)
+        let cards = panels(for: providers)
+        #if os(macOS)
+        let showsProfileLabels = dashboardPaneActive && !providers.isEmpty
+        #endif
         VStack(spacing: Theme.Space.s) {
-            ForEach(Array(rows(for: width).enumerated()), id: \.offset) { _, row in
+            ForEach(Array(rows(cards, for: width).enumerated()), id: \.offset) { _, row in
                 HStack(alignment: .top, spacing: Theme.Space.s) {
                     ForEach(row) { panel in
                         view(for: panel)
@@ -266,13 +267,18 @@ struct HomeView: View {
                 .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .animation(.easeOut(duration: 0.18), value: panels.count)
+        .animation(.easeOut(duration: 0.18), value: cards.count)
+        #if os(macOS)
+        .task(id: showsProfileLabels) {
+            guard showsProfileLabels else { return }
+            try? await AgentProfileCatalog.shared.refresh()
+        }
+        #endif
     }
 
-    private func rows(for width: CGFloat) -> [[HomePanel]] {
-        let all = panels
-        let count = columnCount(for: width)
-        guard count > 0 else { return [all] }
+    private func rows(_ all: [HomePanel], for width: CGFloat) -> [[HomePanel]] {
+        let fits = Int((width + Theme.Space.s) / (.panelWidth + Theme.Space.s))
+        let count = max(1, min(all.count, fits))
         return stride(from: 0, to: all.count, by: count).map {
             Array(all[$0..<min($0 + count, all.count)])
         }
@@ -300,17 +306,12 @@ struct HomeView: View {
         return profiles.profile(provider.profileId)?.title
     }
 
-    private var panels: [HomePanel] {
-        var out = PlanLimits.visible(model.planLimits).map { HomePanel(kind: .limits($0)) }
+    private func panels(for providers: [ProviderLimits]) -> [HomePanel] {
+        var out = providers.map { HomePanel(kind: .limits($0)) }
         if !model.planBySource.isEmpty {
             out.append(HomePanel(kind: .planUsage(model.planBySource)))
         }
         return out
-    }
-
-    private func columnCount(for width: CGFloat) -> Int {
-        let fits = Int((width + Theme.Space.s) / (.panelWidth + Theme.Space.s))
-        return max(1, min(panels.count, fits))
     }
 
 

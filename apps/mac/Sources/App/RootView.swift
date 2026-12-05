@@ -717,11 +717,6 @@ struct RootView: View {
                 if next.isGlobal(.machines) {
                     machines.syncConnectedPeers(workspaces.connectedRemotePeerKeys)
                 }
-                guard next.isGlobal(.home) else { return }
-                Task {
-                    await BridgeLaunch.wait()
-                    await home.refreshIfStale()
-                }
             }
             .onChange(of: workspaces.front(in: route.workspaceID ?? "")) { _, front in
                 syncRouteToFront(front)
