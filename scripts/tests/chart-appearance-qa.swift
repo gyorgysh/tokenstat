@@ -220,6 +220,53 @@ private struct ChartAppearanceFixture: View {
         }
         precondition(slices > 1000, "A donut preview must contain its real slices, not only the legend captured before its entry animation")
         render(revisitedDonut)
+        // This accessory fixture stays behind other applications. Exercise the active
+        // lifecycle explicitly while the same real WebKit window remains visible.
+        NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
+        _ = evaluate(revisitedDonut, """
+            window.name = "previous chart";
+            window.chartOwnerProbe = "previous chart";
+            sessionStorage.setItem("owner", "previous chart");
+            localStorage.setItem("owner", "previous chart");
+            document.getElementById("table-toggle").click();
+            """)
+        window.orderOut(nil)
+        wait("The retired chart kept its browser attached") { browser(host) == nil }
+        host.rootView = ChartAppearanceFixture(source: source, dark: false, reading: 20)
+        window.orderBack(nil)
+        wait("The replacement chart did not mount") { browser(host) != nil }
+        let replacement = browser(host)!
+        precondition(replacement === revisitedDonut, "The recent clean runtime should serve this remount")
+        beforeRender(replacement, dark: false)
+        let pristine = evaluate(replacement, """
+            !window.name && !window.chartOwnerProbe && !sessionStorage.getItem("owner") &&
+            !localStorage.getItem("owner") && document.getElementById("data-panel").hidden
+            """) as? Bool
+        precondition(pristine == true && !replacement.canGoBack && !replacement.canGoForward,
+                     "Previous chart state or browsing history reached a new owner")
+        render(replacement)
+        // Hold this fixture's retiring WebContent process so its deadline expires.
+        // The app process can still deactivate, release the row, or choose a new row.
+        _ = evaluate(replacement, """
+            window.TokenstatChart = { ...window.TokenstatChart, dispose() {
+                const end = performance.now() + 650;
+                while (performance.now() < end) {}
+            } };
+            """)
+        window.orderOut(nil)
+        wait("The replacement kept its browser attached") { browser(host) == nil }
+        host.rootView = ChartAppearanceFixture(source: source + " ", dark: false, reading: 21)
+        window.orderBack(nil)
+        wait("The fresh chart viewport was missing") { viewport(host)?.content != nil }
+        NotificationCenter.default.post(name: NSApplication.didResignActiveNotification, object: NSApp)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.40))
+        precondition(browser(host) == nil, "An inactive row must not allocate a new browser after a cleanup timeout")
+        NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
+        wait("The replacement did not recover when the app became active") { browser(host) != nil }
+        let recovered = browser(host)!
+        precondition(recovered !== replacement, "A timed-out runtime must be discarded")
+        beforeRender(recovered, dark: false)
+        render(recovered)
         window.orderOut(nil)
         wait("A hidden donut kept its chart browser") { browser(host) == nil }
         window.close()

@@ -124,14 +124,32 @@ private struct ChartWebView: ChartRepresentable {
     }
 
     private func installBrowser(_ coordinator: Coordinator, in surface: ChartSurfaceView) {
+        if let url = Bundle.main.url(forResource: "runtime", withExtension: nil)?.appendingPathComponent("index.html"),
+           let entry = ChartBrowserCache.shared.take(for: url) {
+            coordinator.pendingCheckout = entry
+            entry.take { [weak coordinator, weak surface] browser in
+                guard let coordinator, !coordinator.stopped, let surface, coordinator.surface === surface else { return }
+                coordinator.pendingCheckout = nil
+                if let browser {
+                    coordinator.owner.attachBrowser(coordinator, in: surface, preparedBrowser: browser)
+                } else {
+                    coordinator.retryBrowser(in: surface)
+                }
+            }
+            return
+        }
+        attachBrowser(coordinator, in: surface, preparedBrowser: nil)
+    }
+
+    private func attachBrowser(_ coordinator: Coordinator, in surface: ChartSurfaceView, preparedBrowser: WKWebView?) {
         let directory = Bundle.main.url(forResource: "runtime", withExtension: nil)
         #if os(macOS)
-        let standby = ChartRendererStandby.isEnabled
+        let standby = preparedBrowser == nil && ChartRendererStandby.isEnabled
             ? directory.flatMap { ChartRendererStandby.shared.take(directory: $0) }
             : nil
-        let view = standby?.browser ?? Self.makeBrowser()
+        let view = preparedBrowser ?? standby?.browser ?? Self.makeBrowser()
         #else
-        let view = Self.makeBrowser()
+        let view = preparedBrowser ?? Self.makeBrowser()
         #endif
         let controller = view.configuration.userContentController
         controller.add(coordinator, name: "chart")
@@ -154,6 +172,10 @@ private struct ChartWebView: ChartRepresentable {
             return
         }
         coordinator.pageURL = directory.appendingPathComponent("index.html")
+        if preparedBrowser != nil {
+            coordinator.finishThemedPage(view)
+            return
+        }
         #if os(macOS)
         if let standby {
             coordinator.adoptStandby(view, documentReady: standby.documentReady)
@@ -269,12 +291,14 @@ private struct ChartWebView: ChartRepresentable {
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         var owner: ChartWebView
+        private var retryObserver: NSObjectProtocol?
         weak var webView: WKWebView?
         fileprivate weak var surface: ChartSurfaceView?
         private var capturing = false
         private var pendingCapture = false
         var pageURL: URL?
         private var loaded = false
+        fileprivate var pendingCheckout: RetiredChartBrowser?
         #if os(macOS)
         private var standbyNeedsTheme = false
         #endif
@@ -324,21 +348,52 @@ private struct ChartWebView: ChartRepresentable {
             }
             render()
         }
+        fileprivate func retryBrowser(in surface: ChartSurfaceView) {
+            guard !stopped, self.surface === surface else { return }
+            if ChartBrowserCache.shared.isForeground {
+                owner.attachBrowser(self, in: surface, preparedBrowser: nil)
+            } else if retryObserver == nil {
+                retryObserver = NotificationCenter.default.addObserver(
+                    forName: ChartBrowserCache.activeNotification, object: nil, queue: .main
+                ) { [weak self, weak surface] _ in
+                    MainActor.assumeIsolated {
+                        guard let self, let surface else { return }
+                        self.cancelRetry()
+                        guard !self.stopped, self.surface === surface else { return }
+                        self.owner.attachBrowser(self, in: surface, preparedBrowser: nil)
+                    }
+                }
+            }
+        }
+        private func cancelRetry() {
+            if let retryObserver { NotificationCenter.default.removeObserver(retryObserver) }
+            retryObserver = nil
+        }
         func dispose() {
+            cancelRetry()
             stopped = true
             if let surface { release(surface) }
             else if let webView { unmount(webView) }
         }
         fileprivate func release(_ surface: ChartSurfaceView) {
             guard surface === self.surface else { return }
+            cancelRetry()
             #if os(macOS)
             surface.cancelPendingBrowser()
             #endif
+            if let entry = pendingCheckout {
+                pendingCheckout = nil
+                self.surface = nil
+                entry.cancel()
+            }
             if let webView { unmount(webView) }
             else { self.surface = nil; prepared = nil }
         }
         func unmount(_ browser: WKWebView) {
             guard webView === browser else { return }
+            // A first-time chart leaves immediately. Reserve a renderer only when
+            // a previously rendered preview proved that a chart was revisited.
+            let reusablePage = loaded && surface?.hasPreview == true && surface?.isWaitingForPaint == false ? pageURL : nil
             loaded = false; rendered = ""; prepared = nil; pageURL = nil; webView = nil; surface = nil; capturing = false; pendingCapture = false
             #if os(macOS)
             standbyNeedsTheme = false
@@ -346,6 +401,7 @@ private struct ChartWebView: ChartRepresentable {
             browser.stopLoading()
             browser.configuration.userContentController.removeScriptMessageHandler(forName: "chart")
             browser.navigationDelegate = nil
+            if let reusablePage { ChartBrowserCache.shared.park(browser, url: reusablePage) }
         }
         #if os(macOS)
         fileprivate func adoptStandby(_ browser: WKWebView, documentReady: Bool) {
@@ -354,6 +410,10 @@ private struct ChartWebView: ChartRepresentable {
         }
         private func finishStandby(_ browser: WKWebView) {
             standbyNeedsTheme = false
+            finishThemedPage(browser)
+        }
+        #endif
+        fileprivate func finishThemedPage(_ browser: WKWebView) {
             browser.evaluateJavaScript(owner.themeBootstrap) { [weak self, weak browser] _, error in
                 guard let self, !self.stopped, let browser, self.webView === browser else { return }
                 if let error { self.owner.onError(error.localizedDescription); return }
@@ -361,7 +421,6 @@ private struct ChartWebView: ChartRepresentable {
                 self.render()
             }
         }
-        #endif
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             guard !stopped, self.webView === webView else { return }
             #if os(macOS)
@@ -557,9 +616,9 @@ private final class ChartSurfaceView: ChartViewportContent {
     private let preview = ChartPreviewImageView()
     private var revision = ""
     private(set) var isWaitingForPaint = true
+    fileprivate var hasPreview: Bool { preview.image != nil }
     #if os(macOS)
     private var panelColor = NSColor.clear
-    fileprivate var hasPreview: Bool { preview.image != nil }
     private var pendingBrowser: (() -> Void)?
     private var displayTick: CADisplayLink?
     private var previewHadFrame = false
@@ -757,6 +816,152 @@ private enum ChartPaintDiagnostics {
     }
 }
 #endif
+
+// A retired renderer may be checked out only after its old page and data have been cleared.
+@MainActor
+private final class RetiredChartBrowser: NSObject, WKNavigationDelegate {
+    private(set) var browser: WKWebView?
+    let url: URL
+    private let idlePageURL: URL
+    private var expectedURL: URL
+    private var didClearData = false
+    private var completion: ((WKWebView?) -> Void)?
+
+    init(_ browser: WKWebView, url: URL) {
+        self.browser = browser
+        self.url = url
+        let idlePageURL = url.deletingLastPathComponent().appendingPathComponent("idle.html")
+        self.idlePageURL = idlePageURL
+        self.expectedURL = idlePageURL
+        super.init()
+        browser.navigationDelegate = self
+        browser.configuration.userContentController.removeAllUserScripts()
+        // Replacing the current page discards its JS heap and history entry. No chart
+        // runtime is loaded again until another viewport needs it.
+        let retire = """
+        (() => {
+            window.TokenstatChart.dispose();
+            window.name = '';
+            sessionStorage.clear();
+            location.replace('idle.html');
+        })()
+        """
+        browser.evaluateJavaScript(retire) { [weak self] _, error in
+            if error != nil, self?.browser?.url != self?.idlePageURL { self?.cancel() }
+        }
+    }
+    func take(_ callback: @escaping (WKWebView?) -> Void) {
+        guard browser != nil else { callback(nil); return }
+        completion = callback
+        loadIfNeeded()
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(150)) { [weak self] in
+            if self?.completion != nil { self?.cancel() }
+        }
+    }
+    private func loadIfNeeded() {
+        guard didClearData, expectedURL == idlePageURL, completion != nil, let browser else { return }
+        expectedURL = url
+        browser.evaluateJavaScript("location.replace('index.html')") { [weak self] _, error in
+            if error != nil, self?.browser?.url != self?.url { self?.cancel() }
+        }
+    }
+    func cancel() {
+        let callback = completion
+        completion = nil
+        browser?.navigationDelegate = nil
+        browser?.stopLoading()
+        browser = nil
+        callback?(nil)
+    }
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        decisionHandler(webView === browser && action.targetFrame?.isMainFrame == true && action.request.url == expectedURL ? .allow : .cancel)
+    }
+    func webView(_ webView: WKWebView, didFinish nav: WKNavigation!) {
+        guard webView === browser, webView.url == expectedURL, !webView.canGoBack, !webView.canGoForward else { cancel(); return }
+        if expectedURL == idlePageURL {
+            webView.configuration.websiteDataStore.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
+                                                              modifiedSince: .distantPast) { [weak self] in
+                guard let self, self.browser != nil else { return }
+                self.didClearData = true
+                self.loadIfNeeded()
+            }
+        } else {
+            let callback = completion
+            completion = nil
+            browser = nil
+            webView.navigationDelegate = nil
+            callback?(webView)
+        }
+    }
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { cancel() }
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { cancel() }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { cancel() }
+}
+
+@MainActor
+private final class ChartBrowserCache: NSObject {
+    static let shared = ChartBrowserCache()
+    private var idle: RetiredChartBrowser?
+    private(set) var isForeground: Bool
+    private var pressureUntil: TimeInterval = 0
+    private let memoryPressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+
+    #if os(macOS)
+    static let activeNotification = NSApplication.didBecomeActiveNotification
+    #else
+    static let activeNotification = UIApplication.didBecomeActiveNotification
+    #endif
+
+    override init() {
+        #if os(macOS)
+        isForeground = NSApplication.shared.isActive
+        let inactive = [NSApplication.didResignActiveNotification, NSApplication.didHideNotification]
+        #else
+        isForeground = UIApplication.shared.applicationState == .active
+        let inactive = [UIApplication.willResignActiveNotification, UIApplication.didEnterBackgroundNotification]
+        #endif
+        super.init()
+        NotificationCenter.default.addObserver(self, selector: #selector(activate), name: Self.activeNotification, object: nil)
+        for name in inactive {
+            NotificationCenter.default.addObserver(self, selector: #selector(deactivate), name: name, object: nil)
+        }
+        memoryPressure.setEventHandler { [weak self] in self?.releaseForPressure() }
+        memoryPressure.activate()
+        #if os(iOS)
+        NotificationCenter.default.addObserver(self, selector: #selector(releaseForPressure),
+                                              name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+        #endif
+    }
+    @objc private func activate() { isForeground = true }
+    @objc private func deactivate() { isForeground = false; discard() }
+    @objc private func releaseForPressure() {
+        pressureUntil = ProcessInfo.processInfo.systemUptime + 30
+        discard()
+    }
+    private func discard() {
+        idle?.cancel()
+        idle = nil
+    }
+    func park(_ browser: WKWebView, url: URL) {
+        guard isForeground, ProcessInfo.processInfo.systemUptime >= pressureUntil, idle?.browser == nil,
+              browser.url == url, !browser.canGoBack, !browser.canGoForward,
+              !browser.configuration.websiteDataStore.isPersistent else { return }
+        browser.removeFromSuperview()
+        let entry = RetiredChartBrowser(browser, url: url)
+        idle = entry
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(1500)) { [weak self, weak entry] in
+            guard let self, let entry, self.idle === entry else { return }
+            self.discard()
+        }
+    }
+    func take(for url: URL) -> RetiredChartBrowser? {
+        guard let entry = idle else { return nil }
+        idle = nil
+        guard entry.url == url, entry.browser != nil else { entry.cancel(); return nil }
+        return entry
+    }
+}
 
 #if os(macOS)
 @MainActor
