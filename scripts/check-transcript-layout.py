@@ -387,6 +387,16 @@ assert(TranscriptSlice.hiddenAbove(count: sliceLength + 60, olderOffset: 0) == 6
 assert(TranscriptSlice.revealingEarlier(count: sliceLength + 60, olderOffset: 0) == 60, "one tap cannot overshoot")
 assert(TranscriptSlice.clampOffset(sliceLength * 10, count: sliceLength + 60) == 60, "offset cannot exceed the slice")
 let ids = (0..<(sliceLength + 60)).map { ChatDisplayItem(id: "\($0)") }
+let middle = TranscriptSlice.items(ids, olderOffset: 24)
+assert(middle.startIndex == 36 && middle.endIndex == ids.count - 24)
+let halves = TranscriptSlice.split(middle, measuredFrom: 90)
+assert(halves.lazy.first?.id == "36" && halves.lazy.last?.id == "125")
+assert(halves.measured.first?.id == "126" && halves.measured.last?.id == middle.last?.id)
+let allTail = TranscriptSlice.split(middle, measuredFrom: 0)
+assert(allTail.lazy.isEmpty && allTail.measured.count == sliceLength)
+assert(ids.withUnsafeBufferPointer { source in
+    middle.withUnsafeBufferPointer { $0.baseAddress == source.baseAddress?.advanced(by: middle.startIndex) }
+}, "the bounded viewport must reuse the transcript storage")
 assert(TranscriptSlice.holding(["0"], in: ids, current: 60) == 60, "holding the first visible row keeps the start")
 let grown = (0..<(sliceLength + 70)).map { ChatDisplayItem(id: "\($0)") }
 assert(TranscriptSlice.holding(["0"], in: grown, current: 60) == 70, "a turn below must not slide the window")

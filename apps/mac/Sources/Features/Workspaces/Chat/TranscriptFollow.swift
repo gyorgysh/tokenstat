@@ -71,7 +71,7 @@ enum TranscriptFollow {
     /// whatever the timeline claims is running, one row turns. The rest keep
     /// their accent border and their "Running" label, which is what says so
     /// in words anyway.
-    static func spinningRow(_ items: [ChatDisplayItem]) -> String? {
+    static func spinningRow(_ items: ArraySlice<ChatDisplayItem>) -> String? {
         items.last { item in
             switch item.kind {
             case let .tool(state): return state.running
@@ -119,10 +119,8 @@ enum TranscriptSlice {
         return (end - length)..<end
     }
 
-    static func items(_ items: [ChatDisplayItem], olderOffset: Int) -> [ChatDisplayItem] {
-        if items.count <= length { return items }
-        let span = range(count: items.count, olderOffset: olderOffset)
-        return Array(items[span])
+    static func items(_ items: [ChatDisplayItem], olderOffset: Int) -> ArraySlice<ChatDisplayItem> {
+        items[range(count: items.count, olderOffset: olderOffset)]
     }
 
     /// How many of the newest built rows sit outside the lazy stack.
@@ -156,7 +154,7 @@ enum TranscriptSlice {
     static let measuredWholeMost = 256
     static let measuredWholeHeight = 40_000.0
 
-    static func measuresWhole(_ rows: [ChatDisplayItem]) -> Bool {
+    static func measuresWhole(_ rows: some RandomAccessCollection<ChatDisplayItem>) -> Bool {
         if rows.count <= measuredWhole { return true }
         guard rows.count <= measuredWholeMost else { return false }
         var height = 0.0
@@ -167,7 +165,7 @@ enum TranscriptSlice {
         return true
     }
 
-    static func measuredTailStart(_ rows: [ChatDisplayItem], whole: Bool = false) -> Int {
+    static func measuredTailStart(_ rows: some RandomAccessCollection<ChatDisplayItem>, whole: Bool = false) -> Int {
         if whole, measuresWhole(rows) { return 0 }
         var count = 0
         var covered = 0.0
@@ -179,9 +177,9 @@ enum TranscriptSlice {
         return rows.count - count
     }
 
-    static func split(_ rows: [ChatDisplayItem], measuredFrom start: Int? = nil)
-        -> (lazy: ArraySlice<ChatDisplayItem>, measured: ArraySlice<ChatDisplayItem>) {
-        let cut = start ?? measuredTailStart(rows)
+    static func split<Rows: RandomAccessCollection>(_ rows: Rows, measuredFrom offset: Int? = nil)
+        -> (lazy: Rows.SubSequence, measured: Rows.SubSequence) where Rows.Element == ChatDisplayItem {
+        let cut = rows.index(rows.startIndex, offsetBy: offset ?? measuredTailStart(rows))
         return (rows[..<cut], rows[cut...])
     }
 

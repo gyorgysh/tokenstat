@@ -2307,7 +2307,7 @@ struct ClientChatThread: View {
 
     private static let chaseFrames = 24
 
-    private var visibleItems: [ChatDisplayItem] {
+    private var visibleItems: ArraySlice<ChatDisplayItem> {
         TranscriptSlice.items(model.transcriptItems, olderOffset: sliceOffset)
     }
 

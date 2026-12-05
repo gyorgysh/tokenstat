@@ -1109,7 +1109,7 @@ struct ChatView: View {
 
     private static let settleFrames = 24
 
-    private var visibleItems: [ChatDisplayItem] {
+    private var visibleItems: ArraySlice<ChatDisplayItem> {
         TranscriptSlice.items(model.transcriptItems, olderOffset: sliceOffset)
     }
 
@@ -1997,7 +1997,7 @@ final class TranscriptMeasuredTail {
     private var key: Key?
     private var start = 0
 
-    func split(_ rows: [ChatDisplayItem], generation: UInt64, streaming: Bool, docked: Bool)
+    func split(_ rows: ArraySlice<ChatDisplayItem>, generation: UInt64, streaming: Bool, docked: Bool)
         -> (lazy: ArraySlice<ChatDisplayItem>, measured: ArraySlice<ChatDisplayItem>) {
         // Rows arriving above the reader (an earlier page) keep a whole
         // slice whole while it stays short: moving every row into the
