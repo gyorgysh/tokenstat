@@ -16,6 +16,13 @@ private final class ChartRequestReference {
     init(_ value: ChartWebView.RenderRequest) { self.value = value }
 }
 
+private extension ChartWebView {
+    func deferredFixture(size: CGSize) -> (Coordinator, ChartSurfaceView) {
+        let coordinator = makeCoordinator()
+        return (coordinator, makeView(coordinator, size: size))
+    }
+}
+
 @main struct ChartUpdateQA {
     @MainActor static func main() throws {
         setbuf(stdout, nil)
@@ -105,6 +112,76 @@ private final class ChartRequestReference {
                      "Canonically equivalent text must still deliver the exact new JSON bytes")
         unicode.dispose()
         print("Apple chart updates: source bytes, theme, motion, locale, width, stale/current errors, return to original source and payload release passed")
+
+        let size = CGSize(width: 640, height: 430)
+        let frame = CGRect(origin: .zero, size: size)
+        let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let container = NSView(frame: frame)
+        window.contentView = container
+        defer { window.close() }
+
+        let cachedOwner = owner(json)
+        let cacheKey = cachedOwner.makeCoordinator().prepare().previewKey(width: size.width)
+        let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 2, pixelsHigh: 2, bitsPerSample: 8,
+                                      samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                                      bytesPerRow: 0, bitsPerPixel: 0)!
+        let preview = NSImage(size: bitmap.size)
+        preview.addRepresentation(bitmap)
+        ChartPreviewCache.store(preview, key: cacheKey)
+        func cachedSurface() -> (ChartWebView.Coordinator, ChartSurfaceView) {
+            let (coordinator, surface) = cachedOwner.deferredFixture(size: size)
+            precondition(surface.hasPreview && coordinator.webView == nil, "The exact cached preview must defer WebKit")
+            return (coordinator, surface)
+        }
+        func settle(_ seconds: TimeInterval = 0.02) {
+            RunLoop.current.run(until: Date().addingTimeInterval(seconds))
+        }
+        func wait(_ message: String, for condition: () -> Bool) {
+            let deadline = Date().addingTimeInterval(15)
+            while !condition(), Date() < deadline { settle() }
+            precondition(condition(), message)
+        }
+
+        // Leave this window hidden so the mount needs its timer, not a display tick.
+        let (cancelled, hiddenSurface) = cachedSurface()
+        container.addSubview(hiddenSurface)
+        cancelled.release(hiddenSurface)
+        settle(0.15)
+        precondition(cancelled.webView == nil && cancelled.surface == nil && hiddenSurface.subviews.count == 1,
+                     "Releasing before the fallback must never attach WebKit")
+
+        let (late, lateSurface) = cachedSurface()
+        settle(0.15)
+        precondition(late.webView == nil, "An unattached preview must never create WebKit")
+        container.addSubview(lateSurface)
+        wait("An unchanged preview still needs a mount fallback after late window attachment") { late.webView != nil }
+        late.release(lateSurface)
+
+        let (updated, updatedSurface) = cachedSurface()
+        updated.update(owner(replacement, dark: true, panel: dark))
+        precondition(!updatedSurface.hasPreview && updated.webView == nil,
+                     "A pre-window source/theme change must remove the old preview immediately")
+        container.addSubview(updatedSurface)
+        wait("Attaching a changed preview must mount its current chart") { updated.webView != nil }
+        let updatedBrowser = updated.webView!
+        let expectedTitle = examples[1]["title"] as! String
+        var rendered: [String]?
+        var evaluating = false
+        wait("The deferred browser must render the current source and theme") {
+            if rendered == [expectedTitle, "dark"] { return true }
+            if !evaluating {
+                evaluating = true
+                updatedBrowser.evaluateJavaScript("[document.title, document.documentElement.dataset.theme]") { value, _ in
+                    rendered = value as? [String]
+                    evaluating = false
+                }
+            }
+            return false
+        }
+        updated.release(updatedSurface)
+        print("Apple chart defer: cancellation, late window attachment, and latest source/theme passed")
+
     }
 }
 

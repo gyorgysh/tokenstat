@@ -93,18 +93,42 @@ private struct ChartWebView: ChartRepresentable {
             return coordinator.owner.makeView(coordinator, size: view.bounds.size)
         }
         view.releaseContent = { [weak coordinator] view in
-            if let surface = view as? ChartSurfaceView { coordinator?.unmount(surface.browser) }
+            if let surface = view as? ChartSurfaceView { coordinator?.release(surface) }
         }
         return view
     }
 
     private func makeView(_ coordinator: Coordinator, size: CGSize) -> ChartSurfaceView {
-        let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .nonPersistent()
-        configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
-        configuration.userContentController.add(coordinator, name: "chart")
-        configuration.userContentController.addUserScript(WKUserScript(source: themeBootstrap, injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        let view = WKWebView(frame: .zero, configuration: configuration)
+        let surface = ChartSurfaceView(size: size)
+        let request = coordinator.prepare()
+        surface.prepare(revision: request.revision, key: request.previewKey(width: size.width), panel: panel)
+        coordinator.surface = surface
+        #if os(macOS)
+        if surface.hasPreview {
+            surface.mountAfterPreview { [weak coordinator, weak surface] in
+                guard let coordinator, let surface, !coordinator.stopped, coordinator.surface === surface else { return }
+                coordinator.owner.installBrowser(coordinator, in: surface)
+            }
+            return surface
+        }
+        #endif
+        installBrowser(coordinator, in: surface)
+        return surface
+    }
+
+    private func installBrowser(_ coordinator: Coordinator, in surface: ChartSurfaceView) {
+        let directory = Bundle.main.url(forResource: "runtime", withExtension: nil)
+        #if os(macOS)
+        let standby = ChartRendererStandby.isEnabled
+            ? directory.flatMap { ChartRendererStandby.shared.take(directory: $0) }
+            : nil
+        let view = standby?.browser ?? Self.makeBrowser()
+        #else
+        let view = Self.makeBrowser()
+        #endif
+        let controller = view.configuration.userContentController
+        controller.add(coordinator, name: "chart")
+        controller.addUserScript(WKUserScript(source: themeBootstrap, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         view.navigationDelegate = coordinator
         applyNativeAppearance(view)
         #if os(iOS)
@@ -112,22 +136,31 @@ private struct ChartWebView: ChartRepresentable {
         view.backgroundColor = .clear
         view.scrollView.isScrollEnabled = false
         #endif
-        let surface = ChartSurfaceView(browser: view, size: size)
-        let request = coordinator.prepare()
-        surface.prepare(revision: request.revision, key: request.previewKey(width: size.width), panel: panel)
         coordinator.webView = view
-        coordinator.surface = surface
-        guard let directory = Bundle.main.url(forResource: "runtime", withExtension: nil),
+        surface.install(view)
+        guard let directory,
               FileManager.default.fileExists(atPath: directory.appendingPathComponent("index.html").path) else {
             DispatchQueue.main.async { [weak coordinator, weak view] in
                 guard let coordinator, !coordinator.stopped, let view, coordinator.webView === view else { return }
                 coordinator.owner.onError(L10n.text("common.chart.resources_missing"))
             }
-            return surface
+            return
         }
         coordinator.pageURL = directory.appendingPathComponent("index.html")
+        #if os(macOS)
+        if let standby {
+            coordinator.adoptStandby(view, documentReady: standby.documentReady)
+            return
+        }
+        #endif
         view.loadFileURL(directory.appendingPathComponent("index.html"), allowingReadAccessTo: directory)
-        return surface
+    }
+
+    fileprivate static func makeBrowser() -> WKWebView {
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
+        return WKWebView(frame: .zero, configuration: configuration)
     }
 
     private func applyNativeAppearance(_ view: WKWebView) {
@@ -235,6 +268,9 @@ private struct ChartWebView: ChartRepresentable {
         private var pendingCapture = false
         var pageURL: URL?
         private var loaded = false
+        #if os(macOS)
+        private var standbyNeedsTheme = false
+        #endif
         private var rendered = ""
         private var renderGeneration = 0
         private var prepared: RenderRequest?
@@ -254,6 +290,9 @@ private struct ChartWebView: ChartRepresentable {
             if let surface {
                 let request = prepare()
                 surface.prepare(revision: request.revision, key: request.previewKey(width: surface.bounds.width), panel: owner.panel)
+                #if os(macOS)
+                if !surface.hasPreview { surface.mountPendingBrowser() }
+                #endif
             }
             if appearanceChanged, let webView {
                 owner.applyNativeAppearance(webView)
@@ -266,17 +305,47 @@ private struct ChartWebView: ChartRepresentable {
         }
         func dispose() {
             stopped = true
+            if let surface { release(surface) }
+            else if let webView { unmount(webView) }
+        }
+        fileprivate func release(_ surface: ChartSurfaceView) {
+            guard surface === self.surface else { return }
+            #if os(macOS)
+            surface.cancelPendingBrowser()
+            #endif
             if let webView { unmount(webView) }
+            else { self.surface = nil; prepared = nil }
         }
         func unmount(_ browser: WKWebView) {
             guard webView === browser else { return }
             loaded = false; rendered = ""; prepared = nil; pageURL = nil; webView = nil; surface = nil; capturing = false; pendingCapture = false
+            #if os(macOS)
+            standbyNeedsTheme = false
+            #endif
             browser.stopLoading()
             browser.configuration.userContentController.removeScriptMessageHandler(forName: "chart")
             browser.navigationDelegate = nil
         }
+        #if os(macOS)
+        fileprivate func adoptStandby(_ browser: WKWebView, documentReady: Bool) {
+            standbyNeedsTheme = true
+            if documentReady { finishStandby(browser) }
+        }
+        private func finishStandby(_ browser: WKWebView) {
+            standbyNeedsTheme = false
+            browser.evaluateJavaScript(owner.themeBootstrap) { [weak self, weak browser] _, error in
+                guard let self, !self.stopped, let browser, self.webView === browser else { return }
+                if let error { self.owner.onError(error.localizedDescription); return }
+                self.loaded = true
+                self.render()
+            }
+        }
+        #endif
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             guard !stopped, self.webView === webView else { return }
+            #if os(macOS)
+            if standbyNeedsTheme { finishStandby(webView); return }
+            #endif
             loaded = true; render()
         }
         func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
@@ -337,6 +406,11 @@ private struct ChartWebView: ChartRepresentable {
                 }
                 ChartPreviewCache.store(image, key: key)
                 surface.reveal()
+                #if os(macOS)
+                if ChartRendererStandby.isEnabled {
+                    ChartRendererStandby.shared.schedule(afterPaintIn: surface)
+                }
+                #endif
                 #if DEBUG && os(macOS)
                 ChartPaintDiagnostics.capture(surface, image: image, event: "painted")
                 #endif
@@ -392,10 +466,15 @@ private struct ChartWebView: ChartRepresentable {
 private typealias ChartPreviewImage = NSImage
 private final class ChartPreviewImageView: NSImageView {
     var panelColor = NSColor.clear
+    var afterPreviewDraw: (() -> Void)?
     override var isOpaque: Bool { panelColor.alphaComponent == 1 }
     override func draw(_ dirtyRect: NSRect) {
         panelColor.setFill(); bounds.fill()
         super.draw(dirtyRect)
+        if image != nil, let callback = afterPreviewDraw {
+            afterPreviewDraw = nil
+            callback()
+        }
     }
 }
 #else
@@ -446,24 +525,26 @@ private enum ChartPreviewCache {
 }
 
 private final class ChartSurfaceView: ChartViewportContent {
-    let browser: WKWebView
     private let preview = ChartPreviewImageView()
     private var revision = ""
     private(set) var isWaitingForPaint = true
     #if os(macOS)
     private var panelColor = NSColor.clear
+    fileprivate var hasPreview: Bool { preview.image != nil }
+    private var pendingBrowser: (() -> Void)?
+    private var displayTick: CADisplayLink?
+    private var previewHadFrame = false
+    private var wasAttachedToWindow = false
     override var isOpaque: Bool { panelColor.alphaComponent == 1 }
     override func draw(_ dirtyRect: NSRect) { panelColor.setFill(); bounds.fill() }
     #endif
     #if DEBUG && os(macOS)
     fileprivate let diagnosticID = UUID().uuidString
-    fileprivate var hasPreview: Bool { preview.image != nil }
     fileprivate var diagnosticKey: String {
         SHA256.hash(data: Data(revision.utf8)).map { String(format: "%02x", $0) }.joined()
     }
     #endif
-    init(browser: WKWebView, size: CGSize) {
-        self.browser = browser
+    init(browser: WKWebView? = nil, size: CGSize) {
         super.init(frame: CGRect(origin: .zero, size: size))
         #if os(macOS)
         wantsLayer = true
@@ -474,16 +555,77 @@ private final class ChartSurfaceView: ChartViewportContent {
         preview.contentMode = .scaleToFill
         preview.isAccessibilityElement = false
         #endif
-        for child in [browser, preview] {
-            child.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(child)
-            NSLayoutConstraint.activate([
-                child.leadingAnchor.constraint(equalTo: leadingAnchor), child.trailingAnchor.constraint(equalTo: trailingAnchor),
-                child.topAnchor.constraint(equalTo: topAnchor), child.bottomAnchor.constraint(equalTo: bottomAnchor),
-            ])
-        }
+        addSubview(preview)
+        pin(preview)
+        if let browser { install(browser) }
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    private func pin(_ child: ChartViewportContent) {
+        child.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            child.leadingAnchor.constraint(equalTo: leadingAnchor), child.trailingAnchor.constraint(equalTo: trailingAnchor),
+            child.topAnchor.constraint(equalTo: topAnchor), child.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+    }
+    fileprivate func install(_ browser: WKWebView) {
+        #if os(macOS)
+        addSubview(browser, positioned: .below, relativeTo: preview)
+        #else
+        insertSubview(browser, belowSubview: preview)
+        #endif
+        pin(browser)
+    }
+
+    #if os(macOS)
+    fileprivate func mountAfterPreview(_ mount: @escaping () -> Void) {
+        pendingBrowser = mount
+        preview.afterPreviewDraw = { [weak self] in
+            guard let self, self.window != nil else { return }
+            // Give the cached image one refresh before doing synchronous WebKit work.
+            let link = self.displayLink(target: self, selector: #selector(self.previewFrame(_:)))
+            self.displayTick = link
+            link.add(to: .main, forMode: .common)
+        }
+        scheduleMountWhenAttached()
+    }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil {
+            wasAttachedToWindow = true
+            scheduleMountWhenAttached()
+        } else if wasAttachedToWindow {
+            wasAttachedToWindow = false
+            cancelPendingBrowser()
+        }
+    }
+    private func scheduleMountWhenAttached() {
+        guard window != nil, pendingBrowser != nil else { return }
+        if !hasPreview {
+            mountPendingBrowser()
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) { [weak self] in
+            self?.mountPendingBrowser()
+        }
+    }
+    @objc private func previewFrame(_ link: CADisplayLink) {
+        if previewHadFrame { mountPendingBrowser() }
+        else { previewHadFrame = true }
+    }
+    fileprivate func mountPendingBrowser() {
+        guard window != nil, let mount = pendingBrowser else { return }
+        cancelPendingBrowser()
+        mount()
+    }
+    fileprivate func cancelPendingBrowser() {
+        pendingBrowser = nil
+        preview.afterPreviewDraw = nil
+        displayTick?.invalidate()
+        displayTick = nil
+        previewHadFrame = false
+    }
+    #endif
     func prepare(revision: String, key: String, panel: Color.Resolved) {
         guard revision != self.revision else { return }
         self.revision = revision
@@ -583,6 +725,126 @@ private enum ChartPaintDiagnostics {
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
             record(surface, event: event + "-frame", file: name)
         } catch { }
+    }
+}
+#endif
+
+#if os(macOS)
+@MainActor
+private final class ChartRendererStandby: NSObject, WKNavigationDelegate {
+    static let isEnabled = ProcessInfo.processInfo.arguments.contains("--chart-renderer-standby")
+    static let shared = ChartRendererStandby()
+    private static let idleDelay: TimeInterval = 0.5
+    private static let input: NSEvent.EventTypeMask = [
+        .keyDown, .keyUp, .flagsChanged, .mouseMoved,
+        .leftMouseDown, .rightMouseDown, .otherMouseDown,
+        .leftMouseUp, .rightMouseUp, .otherMouseUp,
+        .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+        .scrollWheel, .gesture, .magnify, .pressure,
+    ]
+    private var browser: WKWebView?
+    private var pageURL: URL?
+    private var ready = false
+    private var scheduled = false
+    private var lastInput = ProcessInfo.processInfo.systemUptime
+    private var resumeAfterPressure: TimeInterval = 0
+    private var inputMonitor: Any?
+    private let memoryPressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+
+    override init() {
+        super.init()
+        let notifications = NotificationCenter.default
+        notifications.addObserver(self, selector: #selector(applicationBecameInactive),
+                                  name: NSApplication.didHideNotification, object: nil)
+        notifications.addObserver(self, selector: #selector(applicationBecameInactive),
+                                  name: NSApplication.didResignActiveNotification, object: nil)
+        inputMonitor = NSEvent.addLocalMonitorForEvents(matching: Self.input) { [weak self] event in
+            self?.lastInput = ProcessInfo.processInfo.systemUptime
+            return event
+        }
+        memoryPressure.setEventHandler { [weak self] in
+            self?.resumeAfterPressure = ProcessInfo.processInfo.systemUptime + 30
+            self?.discard()
+        }
+        memoryPressure.activate()
+    }
+
+    @objc private func applicationBecameInactive() {
+        lastInput = ProcessInfo.processInfo.systemUptime
+        discard()
+    }
+
+    // Only the bundled document is ever loaded here. A checked-out view has
+    // exactly one chart owner and is never returned to standby.
+    func schedule(afterPaintIn surface: ChartSurfaceView) {
+        guard browser == nil, !scheduled else { return }
+        scheduled = true
+        let position = surface.convert(NSPoint.zero, to: nil)
+        let pointer = NSEvent.mouseLocation
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.idleDelay) { [weak self, weak surface] in
+            guard let self else { return }
+            self.scheduled = false
+            let now = ProcessInfo.processInfo.systemUptime
+            guard self.browser == nil, now >= self.resumeAfterPressure, now - self.lastInput >= Self.idleDelay,
+                  let surface, surface.window?.isKeyWindow == true, NSApplication.shared.isActive,
+                  surface.convert(NSPoint.zero, to: nil) == position, NSEvent.mouseLocation == pointer,
+                  let directory = Bundle.main.url(forResource: "runtime", withExtension: nil) else { return }
+            let browser = ChartWebView.makeBrowser()
+            let pageURL = directory.appendingPathComponent("index.html")
+            self.browser = browser
+            self.pageURL = pageURL
+            browser.navigationDelegate = self
+            browser.loadFileURL(pageURL, allowingReadAccessTo: directory)
+            DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(8)) { [weak self, weak browser] in
+                guard let self, let browser, self.browser === browser else { return }
+                self.discard()
+            }
+        }
+    }
+
+    func take(directory: URL) -> (browser: WKWebView, documentReady: Bool)? {
+        let expectedPage = directory.appendingPathComponent("index.html")
+        guard let browser, pageURL == expectedPage, browser.url == nil || browser.url == expectedPage else {
+            discard()
+            return nil
+        }
+        let documentReady = ready
+        detach()
+        return (browser, documentReady)
+    }
+
+    private func detach() {
+        browser?.navigationDelegate = nil
+        browser = nil
+        pageURL = nil
+        ready = false
+    }
+
+    private func discard() {
+        browser?.stopLoading()
+        detach()
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        decisionHandler(webView === browser && action.targetFrame?.isMainFrame == true
+                        && action.request.url == pageURL ? .allow : .cancel)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if webView === browser, webView.url == pageURL { ready = true }
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        if webView === browser { discard() }
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        if webView === browser { discard() }
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        if webView === browser { discard() }
     }
 }
 #endif

@@ -15,6 +15,7 @@ with tempfile.TemporaryDirectory(prefix="tokenstat-chart-updates-") as directory
     resources.mkdir(parents=True)
     binary.parent.mkdir()
     shutil.copytree(root / "apps/localization", resources / "localization")
+    shutil.copytree(root / "apps/charts/runtime", resources / "runtime")
     shutil.copyfile(root / "apps/charts/examples.json", resources / "examples.json")
     (app / "Contents/Info.plist").write_bytes(plistlib.dumps({
         "CFBundleExecutable": binary.name, "CFBundleIdentifier": "ai.tokenstat.chart-updates-qa",
