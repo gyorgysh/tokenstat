@@ -463,6 +463,7 @@ try {
                             )
                         )[0].end < 100,
                     );
+                    assert.equal(await page.locator("#rows tr").count(), 0);
                     await page.locator("#table-toggle").click();
                     assert.equal(await page.locator("#rows tr").count(), 50);
                     await page.locator("#next").click();

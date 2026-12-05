@@ -921,6 +921,10 @@
         document.documentElement.style.colorScheme = dark ? "dark" : "light";
         document.documentElement.dataset.theme = dark ? "dark" : "light";
         theme = readTheme();
+        $("columns").replaceChildren();
+        $("rows").replaceChildren();
+        $("caption").textContent = "";
+        $("page").textContent = "";
         try {
             spec = TokenstatCharts.validate(input);
             buildRows();
@@ -963,7 +967,6 @@
                 const row = rowForEvent(event);
                 if (row) select(row.si, row.di);
             });
-            table();
             $("root").setAttribute("aria-busy", "false");
             measure();
             host({ type: "ready", version: 1, paintToken: settings.paintToken });
