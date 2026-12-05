@@ -87,7 +87,9 @@ enum Bridge {
            let hosted = SocketTransport.connecting(to: path, expectedProtocolVersion: expectedProtocolVersion)
         {
             adopt(Route(transport: hosted, isHosted: true))
-            let spoken = hostProtocolVersion(hosted)
+            let reply = hostProtocolReply(hosted)
+            if reply?.isHostBusy == true { return }
+            let spoken = reply?.result?.protocolVersion
             if !expectedProtocolVersion.isEmpty, spoken != expectedProtocolVersion {
                 if let spoken, let actual = Int(spoken),
                    let expected = Int(expectedProtocolVersion), actual > expected {
@@ -109,18 +111,16 @@ enum Bridge {
     }
 
     private static func hostSpeaksThisProtocol(_ transport: Transport) -> Bool {
-        expectedProtocolVersion.isEmpty || hostProtocolVersion(transport) == expectedProtocolVersion
+        expectedProtocolVersion.isEmpty || hostProtocolReply(transport)?.result?.protocolVersion == expectedProtocolVersion
     }
 
-    private static func hostProtocolVersion(_ transport: Transport) -> String? {
+    private struct HostProtocol: Decodable { let protocolVersion: String }
+
+    private static func hostProtocolReply(_ transport: Transport) -> BridgeEnvelope<HostProtocol>? {
         guard let response = try? transport.call(
             method: "protocol", params: "{}", patience: Patience.interactive
         ) else { return nil }
-        struct Spoken: Decodable { let protocolVersion: String }
-        guard let envelope = try? JSONDecoder().decode(
-            BridgeEnvelope<Spoken>.self, from: Data(response.utf8)
-        ), envelope.ok, let spoken = envelope.result else { return nil }
-        return spoken.protocolVersion
+        return try? JSONDecoder().decode(BridgeEnvelope<HostProtocol>.self, from: Data(response.utf8))
     }
 
     #if DEBUG

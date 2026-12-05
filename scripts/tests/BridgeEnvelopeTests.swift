@@ -21,6 +21,9 @@ import Foundation
             _ = try JSONDecoder().decode(BridgeEnvelope<Receipt>.self, from: empty)
             fatalError("A required result accepted null")
         } catch is DecodingError {}
+        let busy = try JSONDecoder().decode(BridgeEnvelope<Receipt>.self,
+            from: Data(#"{"ok":false,"error":{"code":"host_busy","message":"At capacity"}}"#.utf8))
+        assert(busy.isHostBusy && !failure.isHostBusy && !value.isHostBusy)
         print("Bridge envelopes: null receipts, missing results, values and failure envelopes passed")
     }
 }

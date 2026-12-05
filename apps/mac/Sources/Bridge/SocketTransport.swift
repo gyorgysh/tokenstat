@@ -16,8 +16,15 @@ import Foundation
 /// Framing is the daemon's: one JSON request per line, one response per line,
 /// with the request id echoed back.
 final class SocketTransport: Transport, @unchecked Sendable {
+    private struct IdleConnection {
+        let connection: Connection
+        let expiresAt: DispatchTime
+    }
+
     private let lock = NSCondition()
-    private var idle: [Connection] = []
+    private var idle: [IdleConnection] = []
+    private var idleTrimScheduled = false
+    private let idleTrimDelay: DispatchTimeInterval
     private var live = 0
 
     private static let maxIdle = 8
@@ -33,15 +40,20 @@ final class SocketTransport: Transport, @unchecked Sendable {
 
     var describedAs: String { L10n.text("apple.sockettransport.daemon_at_0.3313a150", "\(path)") }
 
-    init(path: String, expectedProtocolVersion: String? = nil) {
+    init(
+        path: String,
+        expectedProtocolVersion: String? = nil,
+        idleTrimDelay: DispatchTimeInterval = .seconds(5)
+    ) {
         self.path = path
         self.expectedProtocolVersion = expectedProtocolVersion
+        self.idleTrimDelay = idleTrimDelay
     }
 
     static func connecting(to path: String, expectedProtocolVersion: String? = nil) -> SocketTransport? {
         guard let probe = try? Connection(path: path) else { return nil }
         let transport = SocketTransport(path: path, expectedProtocolVersion: expectedProtocolVersion)
-        transport.idle.append(probe)
+        transport.idle.append(IdleConnection(connection: probe, expiresAt: .now() + transport.idleTrimDelay))
         transport.live = 1
         return transport
     }
@@ -260,7 +272,7 @@ final class SocketTransport: Transport, @unchecked Sendable {
         defer { lock.unlock() }
         let deadline = Date().addingTimeInterval(patience)
         while true {
-            if let pooled = idle.popLast() { return pooled }
+            if let pooled = idle.popLast() { return pooled.connection }
             if live < Self.maxLive {
                 live += 1
                 return nil
@@ -307,10 +319,38 @@ final class SocketTransport: Transport, @unchecked Sendable {
             lock.unlock()
         }
         if reusable, idle.count < Self.maxIdle {
-            idle.append(connection)
+            idle.append(IdleConnection(connection: connection, expiresAt: .now() + idleTrimDelay))
+            scheduleIdleTrim()
         } else {
             live -= 1
         }
+    }
+
+    // Called under lock. A warm socket stays available after a burst. Surplus
+    // sockets only hold host connection slots while they may still be reused.
+    private func scheduleIdleTrim() {
+        guard idle.count > 1, !idleTrimScheduled, let oldest = idle.first else { return }
+        idleTrimScheduled = true
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: oldest.expiresAt) { [weak self] in
+            self?.trimIdleConnections()
+        }
+    }
+
+    private func trimIdleConnections() {
+        lock.lock()
+        defer { lock.unlock() }
+        idleTrimScheduled = false
+        let now = DispatchTime.now()
+        // Use the current idle entries. A checked-out socket isn't in the
+        // pool, and a socket returned meanwhile has a new expiry.
+        var removed = false
+        while idle.count > 1 && idle[0].expiresAt <= now {
+            idle.removeFirst()
+            live -= 1
+            removed = true
+        }
+        if removed { lock.broadcast() }
+        scheduleIdleTrim()
     }
 
     private static func line(method: String, params: String) -> Data {

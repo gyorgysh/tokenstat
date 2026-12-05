@@ -10,6 +10,8 @@ struct BridgeEnvelope<T: Decodable>: Decodable {
     let result: T?
     let error: Failure?
 
+    var isHostBusy: Bool { !ok && error?.code == "host_busy" }
+
     private enum CodingKeys: String, CodingKey { case ok, result, error }
 
     init(from decoder: Decoder) throws {

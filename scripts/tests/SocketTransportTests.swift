@@ -98,7 +98,7 @@ private final class ProtocolServer: @unchecked Sendable {
     private let lock = NSLock()
     private var received: [[String]] = []
 
-    init(replies: [String?], answerWork: Bool = true) throws {
+    init(replies: [String?], answerWork: Bool = true, servePool: (@Sendable (Int32) -> Void)? = nil) throws {
         self.replies = replies
         self.answerWork = answerWork
         directory = URL(fileURLWithPath: "/tmp").appendingPathComponent("tokenstat-contract-\(UUID().uuidString)")
@@ -116,7 +116,9 @@ private final class ProtocolServer: @unchecked Sendable {
             }
         }
         assert(bound == 0 && listen(listener, 4) == 0)
-        DispatchQueue.global().async { self.serve() }
+        DispatchQueue.global().async {
+            if let servePool { servePool(self.listener) } else { self.serve() }
+        }
     }
 
     deinit {
@@ -184,25 +186,9 @@ private final class ProtocolServer: @unchecked Sendable {
                 let server = try ClosingServer()
                 let transport = SocketTransport.connecting(to: server.path)!
                 if method == "workflow.run", !remote {
-                    var found = false
-                    for descriptor: Int32 in 0..<256 {
-                        var address = sockaddr_un()
-                        var length = socklen_t(MemoryLayout<sockaddr_un>.size)
-                        let connected = withUnsafeMutablePointer(to: &address) { pointer in
-                            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                                getpeername(descriptor, $0, &length)
-                            }
-                        }
-                        guard connected == 0, address.sun_family == sa_family_t(AF_UNIX) else { continue }
-                        let path = withUnsafeBytes(of: address.sun_path) {
-                            String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
-                        }
-                        guard path == server.path else { continue }
-                        found = true
-                        assert(fcntl(descriptor, F_GETFD) & FD_CLOEXEC != 0,
-                               "Spawned agents must not retain a daemon socket")
-                    }
-                    assert(found)
+                    let sockets = descriptors(connectedTo: server.path)
+                    assert(!sockets.isEmpty && sockets.allSatisfy { fcntl($0, F_GETFD) & FD_CLOEXEC != 0 },
+                           "Spawned agents must not retain a daemon socket")
                 }
                 let outer = remote ? "remote.call" : method
                 let params = remote ? "{\"peer\":\"fixture\",\"method\":\"\(method)\",\"params\":{}}" : "{}"
@@ -247,7 +233,95 @@ private final class ProtocolServer: @unchecked Sendable {
             assertionFailure("Connected to a missing socket")
         } catch BridgeError.core(let code, _) { assert(code == "host_unreachable", code) }
         try protocolChecks()
+        try idlePoolChecks()
         print("Socket transport: written sends are never replayed after disconnect; direct, forwarded, pooled and urgent calls preserve uncertainty")
+    }
+
+    private static func descriptors(connectedTo expectedPath: String) -> Set<Int32> {
+        Set((Int32(0)..<Int32(256)).compactMap { descriptor in
+            var address = sockaddr_un()
+            var length = socklen_t(MemoryLayout<sockaddr_un>.size)
+            let connected = withUnsafeMutablePointer(to: &address) { pointer in
+                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    getpeername(descriptor, $0, &length)
+                }
+            }
+            guard connected == 0, address.sun_family == sa_family_t(AF_UNIX) else { return nil }
+            let path = withUnsafeBytes(of: address.sun_path) {
+                String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
+            }
+            return path == expectedPath ? descriptor : nil
+        })
+    }
+
+    private static func idlePoolChecks() throws {
+        let started = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let slowDone = DispatchSemaphore(value: 0)
+        let server = try ProtocolServer(replies: [], servePool: { listener in
+            for _ in 0..<4 {
+                var ready = pollfd(fd: listener, events: Int16(POLLIN), revents: 0)
+                guard poll(&ready, 1, 5_000) > 0 else { return }
+                let connection = accept(listener, nil, nil)
+                guard connection >= 0 else { return }
+                DispatchQueue.global().async {
+                    defer { close(connection) }
+                    var noPipe: Int32 = 1
+                    _ = setsockopt(connection, SOL_SOCKET, SO_NOSIGPIPE, &noPipe, socklen_t(MemoryLayout<Int32>.size))
+                    var request = Data()
+                    var byte: UInt8 = 0
+                    while read(connection, &byte, 1) == 1 {
+                        if byte != 10 {
+                            request.append(byte)
+                            continue
+                        }
+                        let line = String(decoding: request, as: UTF8.self)
+                        request.removeAll(keepingCapacity: true)
+                        if line.contains("fixture.slow") {
+                            started.signal()
+                            guard release.wait(timeout: .now() + 4) == .success else { return }
+                        } else if line.contains("fixture.burst") {
+                            Thread.sleep(forTimeInterval: 0.20)
+                        }
+                        let reply = Data("{\"ok\":true,\"result\":{}}\n".utf8)
+                        let written = reply.withUnsafeBytes { write(connection, $0.baseAddress, $0.count) }
+                        guard written == reply.count else { return }
+                    }
+                }
+            }
+        })
+        let transport = SocketTransport(path: server.path, idleTrimDelay: .milliseconds(700))
+        for repeatBurst in [false, true] {
+            let previous = descriptors(connectedTo: server.path)
+            DispatchQueue.concurrentPerform(iterations: 4) { _ in
+                let reply = try! transport.call(method: "fixture.burst", params: "{}", patience: 3)
+                precondition(reply.contains("\"ok\":true"))
+            }
+            let held = descriptors(connectedTo: server.path)
+            precondition(held.count == 4 && (!repeatBurst || held == previous), "Burst did not reuse the full warm pool")
+        }
+        DispatchQueue.global().async {
+            let reply = try! transport.call(method: "fixture.slow", params: "{}", patience: 4)
+            precondition(reply.contains("\"ok\":true"))
+            slowDone.signal()
+        }
+        precondition(started.wait(timeout: .now() + 1) == .success)
+        func waitForEndpoints(_ count: Int) {
+            let deadline = DispatchTime.now() + 2
+            while DispatchTime.now() < deadline && descriptors(connectedTo: server.path).count != count {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            precondition(descriptors(connectedTo: server.path).count == count)
+        }
+        waitForEndpoints(2)
+        precondition(slowDone.wait(timeout: .now()) == .timedOut, "Trim interrupted an active request")
+        let ready = descriptors(connectedTo: server.path)
+        let probe = try transport.call(method: "protocol", params: "{}", patience: 2)
+        precondition(probe.contains("\"ok\":true") && descriptors(connectedTo: server.path) == ready)
+        release.signal()
+        precondition(slowDone.wait(timeout: .now() + 1) == .success)
+        waitForEndpoints(1)
+        print("Socket transport trims idle surplus and preserves burst reuse, an active request, and one hot connection")
     }
 
     private static func protocolChecks() throws {
