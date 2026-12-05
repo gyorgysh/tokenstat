@@ -1856,6 +1856,7 @@ struct ClientChatThread: View {
                 }
             }
             .transcriptOpensAtEnd()
+            .preserveStreamingScrollback(!follow.pinned && !follow.settling, window: window)
             .chatDropSurface(enabled: acceptsDrops, isTargeted: $transcriptDropTargeted, receive: receive)
             .scrollDismissesKeyboard(.immediately)
             .clientHideScrollEdgeEffect(for: .bottom)

@@ -1087,8 +1087,7 @@ extension View {
 
     @ViewBuilder
     func preserveStreamingScrollback(_ preserve: Bool, window: TranscriptWindow) -> some View {
-        #if os(macOS)
-        if #available(macOS 15.0, *) {
+        if #available(macOS 15.0, iOS 18.0, *) {
             transaction { transaction in
                 if preserve, !window.isRestoringPage {
                     transaction.scrollContentOffsetAdjustmentBehavior = .disabled
@@ -1097,9 +1096,6 @@ extension View {
         } else {
             self
         }
-        #else
-        self
-        #endif
     }
 
     func chatScrollMetrics(_ note: @escaping (TranscriptMetrics) -> Void) -> some View {
