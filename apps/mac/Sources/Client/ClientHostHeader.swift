@@ -14,6 +14,7 @@ struct ClientHostHeader: View {
     let online: Bool?
     var reach: String?
     var showsOpenWork = true
+    var loadsAuxiliaryDetails = true
 
     @Environment(AccountModel.self) private var account
 
@@ -56,14 +57,15 @@ struct ClientHostHeader: View {
                 Spacer(minLength: 0)
             }
 
-            if online == true, !peerKey.isEmpty {
+            if loadsAuxiliaryDetails, online == true, !peerKey.isEmpty {
                 HostStatsBar(peer: peerKey, online: true)
             }
 
             if showsOpenWork { openWork }
             if showsScreen { viewScreen }
         }
-        .task(id: peerKey) {
+        .task(id: loadsAuxiliaryDetails ? peerKey : nil) {
+            guard loadsAuxiliaryDetails else { return }
             let wanted = peerKey
             hostShowsScreen = nil
             let answer = try? await Bridge.peerCanShowScreen(wanted)

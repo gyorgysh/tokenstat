@@ -283,7 +283,6 @@ private final class ChatMetalImageView: MTKView, MTKViewDelegate {
     private static let renderer: Renderer? = {
         let arguments = ProcessInfo.processInfo.arguments
         guard !arguments.contains("--native-chat-rendering"),
-              arguments.contains("--metal-chat-rendering") || arguments.contains("--metal-chat-images"),
               let device = MTLCreateSystemDefaultDevice(),
               let queue = device.makeCommandQueue() else { return nil }
         return Renderer(queue: queue)
@@ -337,7 +336,10 @@ private final class ChatMetalImageView: MTKView, MTKViewDelegate {
         revision &+= 1
         metalLayer?.opacity = 0
         image = nil
-        guard pixels.colorSpace?.name == CGColorSpace.sRGB, !pixels.bitmapInfo.contains(.floatComponents),
+        // The drawable and cached texture each hold a full-size image.
+        // Keep large images on the system image viewer.
+        guard pixels.width <= 3072, pixels.height <= 3072, pixels.width * pixels.height <= 4 * 1024 * 1024,
+              pixels.colorSpace?.name == CGColorSpace.sRGB, !pixels.bitmapInfo.contains(.floatComponents),
               pixels.bitsPerComponent == 8 else { return }
         image = pixels
         drawableSize = CGSize(width: pixels.width, height: pixels.height)

@@ -92,7 +92,10 @@ struct ClientSecurityCard: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .task(id: peerKey) { await load() }
+        .task(id: isExpanded ? (peerKey ?? "") : nil) {
+            guard isExpanded else { return }
+            await load()
+        }
     }
 
     private func keyRow(title: String, words: String?, fingerprint: String, key: String) -> some View {

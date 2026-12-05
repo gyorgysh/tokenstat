@@ -923,19 +923,38 @@ final class ChatModel {
     private(set) var holdsPreviewOffline = false
     @ObservationIgnored private var previewRevision: UInt64 = 0
     private struct PreviewFoldKey: Equatable {
+        var generation: UInt64
         var revision: UInt64
         var detail: ChatDetail
         var open: Bool
         var toggled: Set<String>
     }
-    @ObservationIgnored private var previewFoldCache: [ChatDisplayItem] = []
-    @ObservationIgnored private var previewFoldKey: PreviewFoldKey?
+    private struct PreparedPreview {
+        let key: PreviewFoldKey
+        let rows: [ChatDisplayItem]
+        let continuity: ChatFoldContinuity
+        let replies: ChatReplySplit.Cache
+    }
+    @ObservationIgnored private var preparedPreview: PreparedPreview?
 
     private func clearRecentMessagePreview() {
         if !recentMessagePreview.isEmpty { recentMessagePreview = [] }
+        preparedPreview = nil
     }
 
     @ObservationIgnored private var previewReads: Set<String> = []
+    #if os(macOS)
+    private struct PreviewListKey: Hashable {
+        let owner: String
+        let folder: String
+        let session: UInt64
+    }
+    @ObservationIgnored private var previewListReads: [PreviewListKey: Task<[ChatConversation]?, Never>] = [:]
+    #endif
+
+    enum PreviewSource: String {
+        case hover, nearby, sidebar, project, recent
+    }
 
     private func cancelPreviewWarmup() {
         warmGeneration &+= 1
@@ -945,7 +964,8 @@ final class ChatModel {
         warmQueueOwner = nil
     }
 
-    func warmConversationPreview(_ conversation: ChatConversation, in folder: String) async {
+    func warmConversationPreview(_ conversation: ChatConversation, in folder: String,
+                                 source: PreviewSource = .hover) async {
         #if os(macOS)
         guard !Task.isCancelled, !pagingUnavailable,
               !(folderID == folder && selected?.id == conversation.id),
@@ -953,28 +973,33 @@ final class ChatModel {
               owner.scope == WorkSessionContext.shared.scope else { return }
         let key = WorkReferenceKey.folder(scope: owner.scope, hostIdentity: owner.host,
             workspaceID: owner.workspace) + WorkReferenceKey.encode(conversation.id)
+        // Keep one of the two preview slots available for pointer intent.
+        let limit = source == .hover ? 2 : 1
         guard !recentMessages.contains(key),
-              previewReads.count < 2,
+              previewReads.count < limit,
               previewReads.insert(key).inserted else { return }
         defer { previewReads.remove(key) }
         let epoch = previewCacheEpoch
+        let session = WorkSessionContext.shared.generation
         let route = WorkDestinationResolver.route(folderID: folder,
             explicitPeer: folder == folderID ? peer : nil)
+        func canStore() -> Bool {
+            guard !Task.isCancelled, WorkSessionContext.shared.generation == session,
+                  WorkSessionContext.shared.scope == owner.scope, previewCacheEpoch == epoch,
+                  let current = continuityOwner(folderID: folder),
+                  current.scope == owner.scope, current.host == owner.host, current.workspace == owner.workspace
+            else { return false }
+            return !recentMessages.contains(key) && !(folderID == folder && selected?.id == conversation.id)
+        }
         do {
             let page = try await Bridge.chatEventPage(id: conversation.id, cursor: nil,
                 limit: ChatPaging.previewPageEvents, peer: route.peer, includeUsage: false)
-            guard !Task.isCancelled, WorkSessionContext.shared.scope == owner.scope,
-                  continuityScope == owner.scope, previewCacheEpoch == epoch,
-                  !recentMessages.contains(key),
-                  !(folderID == folder && selected?.id == conversation.id) else { return }
+            guard canStore() else { return }
             let rows = try await previewProjector.project(page.events,
                 backend: conversation.backend, running: conversation.running)
-            guard !Task.isCancelled, WorkSessionContext.shared.scope == owner.scope,
-                  continuityScope == owner.scope, previewCacheEpoch == epoch,
-                  !recentMessages.contains(key),
-                  !(folderID == folder && selected?.id == conversation.id) else { return }
+            guard canStore() else { return }
             recentMessages.store(rows, for: key, speculative: true) { $0.estimatedBytes }
-            DiagnosticsLog.note("chat preview prepared source=hover rows=\(rows.count) held=\(recentMessages.contains(key))")
+            DiagnosticsLog.note("chat preview prepared source=\(source.rawValue) rows=\(rows.count) held=\(recentMessages.contains(key))")
             Self.warmPreviewMarkdown(recentMessages.peek(key))
         } catch { }
         #endif
@@ -984,83 +1009,101 @@ final class ChatModel {
     func warmWorkspacePreviews(_ folder: String, includeMessages: Bool = true) async -> Bool {
         #if os(macOS)
         let scope = WorkSessionContext.shared.scope
+        let session = WorkSessionContext.shared.generation
         let epoch = previewCacheEpoch
         let route = Bridge.chatRoute(workspaceID: folder, peer: nil)
         if route.peer == nil { await WorkSessionContext.shared.resolveLocalHostIdentity() }
         guard let scope, let host = route.peer ?? WorkSessionContext.shared.localHostIdentity,
+              session == WorkSessionContext.shared.generation,
               !Task.isCancelled, scope == WorkSessionContext.shared.scope else { return true }
-        let listRead = beginChatListRead(workspaceID: route.workspaceID, peer: route.peer, scope: scope)
-        do {
-            let answer = try await Bridge.chats(workspaceID: route.workspaceID, peer: route.peer)
-            guard !Task.isCancelled, scope == WorkSessionContext.shared.scope else { return true }
-            if continuityScope == nil { continuityScope = scope }
-            guard continuityScope == scope else { return true }
-            let list = applyChatList(answer, read: listRead, current: sidebarChats(in: folder))
-            storeChatListCache(Self.uniqued(list), folderID: folder)
-            guard includeMessages, previewCacheEpoch == epoch else { return true }
-            let prefix = WorkReferenceKey.folder(scope: scope, hostIdentity: host, workspaceID: route.workspaceID)
-            let worth = Self.uniqued(list).filter { !isUnused($0, in: folder) }
-            let candidates = ChatHistoryWindow.previews(in: worth,
-                limit: ChatRecentMessages<ChatDisplayItem>.perFolderLimit) {
-                    folderID == folder && selected?.id == $0.id
-                }
-            for chat in candidates {
-                guard !Task.isCancelled, scope == WorkSessionContext.shared.scope,
-                      previewCacheEpoch == epoch else { return true }
-                if folderID == folder && selected?.id == chat.id { continue }
-                let key = prefix + WorkReferenceKey.encode(chat.id)
-                if recentMessages.contains(key) { continue }
-                while previewReads.count >= 2 {
-                    try await Task.sleep(for: .milliseconds(40))
-                    guard scope == WorkSessionContext.shared.scope,
-                          previewCacheEpoch == epoch else { return true }
-                }
-                if recentMessages.contains(key) || (folderID == folder && selected?.id == chat.id) { continue }
-                guard previewReads.insert(key).inserted else { continue }
-                defer { previewReads.remove(key) }
+        let prefix = WorkReferenceKey.folder(scope: scope, hostIdentity: host, workspaceID: route.workspaceID)
+        let key = PreviewListKey(owner: prefix, folder: folder, session: session)
+        let read: Task<[ChatConversation]?, Never>
+        if let pending = previewListReads[key] {
+            read = pending
+        } else {
+            let listRead = beginChatListRead(workspaceID: route.workspaceID, peer: route.peer, scope: scope)
+            read = Task { [weak self] in
+                guard let self else { return nil }
+                defer { self.previewListReads[key] = nil }
+                guard scope == WorkSessionContext.shared.scope,
+                      session == WorkSessionContext.shared.generation else { return nil }
                 do {
-                    let page = try await Bridge.chatEventPage(id: chat.id, cursor: nil,
-                        limit: ChatPaging.previewPageEvents, peer: route.peer, includeUsage: false)
-                    guard !Task.isCancelled, scope == WorkSessionContext.shared.scope,
-                          previewCacheEpoch == epoch else { return true }
-                    if recentMessages.contains(key) || (folderID == folder && selected?.id == chat.id) { continue }
-                    let rows = try await previewProjector.project(page.events,
-                        backend: chat.backend, running: chat.running)
-                    guard !Task.isCancelled, scope == WorkSessionContext.shared.scope,
-                          previewCacheEpoch == epoch else { return true }
-                    if recentMessages.contains(key) || (folderID == folder && selected?.id == chat.id) { continue }
-                    recentMessages.store(rows, for: key, speculative: true) { $0.estimatedBytes }
-                    DiagnosticsLog.note("chat preview prepared source=workspace rows=\(rows.count) held=\(recentMessages.contains(key))")
-                    Self.warmPreviewMarkdown(recentMessages.peek(key))
+                    let answer = try await Bridge.chats(workspaceID: route.workspaceID, peer: route.peer)
+                    guard scope == WorkSessionContext.shared.scope,
+                          session == WorkSessionContext.shared.generation else { return nil }
+                    if self.continuityScope == nil { self.continuityScope = scope }
+                    guard self.continuityScope == scope else { return nil }
+                    let list = Self.uniqued(self.applyChatList(answer, read: listRead, current: self.sidebarChats(in: folder)))
+                    self.storeChatListCache(list, folderID: folder)
+                    return list
                 } catch {
-                    continue
+                    guard scope == WorkSessionContext.shared.scope, session == WorkSessionContext.shared.generation,
+                          self.chatListCache[folder] == nil else { return nil }
+                    self.sidebarListErrors[folder] = (scope, error.localizedDescription)
+                    if self.sidebarListErrors.count > Self.chatListCacheCap,
+                       let drop = self.sidebarListErrors.keys.first(where: { $0 != folder }) {
+                        self.sidebarListErrors.removeValue(forKey: drop)
+                    }
+                    return nil
                 }
             }
-            return true
-        } catch {
-            guard !Task.isCancelled, scope == WorkSessionContext.shared.scope else { return true }
-            guard chatListCache[folder] == nil else { return false }
-            sidebarListErrors[folder] = (scope, error.localizedDescription)
-            if sidebarListErrors.count > Self.chatListCacheCap,
-               let drop = sidebarListErrors.keys.first(where: { $0 != folder }) {
-                sidebarListErrors.removeValue(forKey: drop)
-            }
-            return false
+            previewListReads[key] = read
         }
+        let answer = await read.value
+        guard !Task.isCancelled, scope == WorkSessionContext.shared.scope,
+              session == WorkSessionContext.shared.generation,
+              continuityScope == nil || continuityScope == scope else { return true }
+        guard let list = answer else { return false }
+        if includeMessages, previewCacheEpoch == epoch {
+            await warmProjectConversations(list, in: folder, limit: ChatRecentMessages<ChatDisplayItem>.perFolderLimit)
+        }
+        return true
         #else
         return true
         #endif
     }
 
     #if os(macOS)
+    func warmActiveProject(_ folder: String) async {
+        let session = WorkSessionContext.shared.generation
+        do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
+        guard await waitForPreviewSlot(), WorkSessionContext.shared.generation == session else { return }
+        if folderID != folder, chatListCache[folder] == nil {
+            guard await warmWorkspacePreviews(folder, includeMessages: false) else { return }
+        }
+        guard !Task.isCancelled, WorkSessionContext.shared.generation == session else { return }
+        await warmProjectConversations(sidebarChats(in: folder), in: folder, limit: 6)
+    }
+
+    private func warmProjectConversations(_ conversations: [ChatConversation], in folder: String, limit: Int) async {
+        let session = WorkSessionContext.shared.generation
+        let epoch = previewCacheEpoch
+        let worth = conversations.lazy.filter { !self.isUnused($0, in: folder) }
+        let candidates = ChatHistoryWindow.previews(in: worth,
+                                                    limit: limit) {
+            folderID == folder && selected?.id == $0.id
+        }
+        for conversation in candidates {
+            guard await waitForPreviewSlot(), WorkSessionContext.shared.generation == session,
+                  previewCacheEpoch == epoch else { return }
+            await warmConversationPreview(conversation, in: folder, source: .project)
+        }
+    }
+
+    private func waitForPreviewSlot() async -> Bool {
+        while !Task.isCancelled, openingConversation || isLoading || !previewReads.isEmpty {
+            do { try await Task.sleep(for: .milliseconds(50)) } catch { return false }
+        }
+        return !Task.isCancelled
+    }
+
     func warmSidebarChats(_ entries: [SidebarChatEntry]) async {
+        let session = WorkSessionContext.shared.generation
         do { try await Task.sleep(for: .milliseconds(1200)) } catch { return }
         for entry in entries {
-            guard !Task.isCancelled else { return }
-            while openingConversation || previewReads.count >= 2 {
-                do { try await Task.sleep(for: .milliseconds(60)) } catch { return }
-            }
-            await warmConversationPreview(entry.conversation, in: entry.folder.id)
+            guard await waitForPreviewSlot(), WorkSessionContext.shared.generation == session else { return }
+            await warmConversationPreview(entry.conversation, in: entry.folder.id, source: .sidebar)
         }
     }
     #endif
@@ -1076,7 +1119,7 @@ final class ChatModel {
             cancelPreviewWarmup()
             warmQueueOwner = prefix
         }
-        let worth = chats.filter { !isUnused($0, in: folderID) }
+        let worth = chats.lazy.filter { !self.isUnused($0, in: folderID) }
         let candidates = ChatHistoryWindow.previews(in: worth,
             limit: ChatRecentMessages<ChatDisplayItem>.perFolderLimit) { $0.id == selected?.id }
         for chat in candidates where !recentMessages.contains(prefix + WorkReferenceKey.encode(chat.id))
@@ -1084,7 +1127,6 @@ final class ChatModel {
             warmQueue.append(chat)
         }
         guard previewWarmTask == nil, !warmQueue.isEmpty else { return }
-        let peer = self.peer
         warmGeneration &+= 1
         let generation = warmGeneration
         previewWarmTask = Task { [weak self] in
@@ -1092,45 +1134,13 @@ final class ChatModel {
                 if let self, self.warmGeneration == generation { self.previewWarmTask = nil }
             }
             try? await Task.sleep(for: .milliseconds(250))
-            while let self, !Task.isCancelled, !self.warmQueue.isEmpty,
+            while let self, !self.warmQueue.isEmpty, await self.waitForPreviewSlot(),
                   self.warmGeneration == generation, self.warmQueueOwner == prefix,
                   self.folderID == folderID, self.continuityScope == owner.scope,
                   WorkSessionContext.shared.scope == owner.scope {
-                if self.previewReads.count >= 2 {
-                    do { try await Task.sleep(for: .milliseconds(40)) } catch { return }
-                    continue
-                }
                 let chat = self.warmQueue.removeFirst()
-                let key = prefix + WorkReferenceKey.encode(chat.id)
-                guard self.selected?.id != chat.id,
-                      self.chats.contains(where: { $0.id == chat.id }),
-                      !self.recentMessages.contains(key),
-                      self.previewReads.insert(key).inserted else { continue }
-                defer { self.previewReads.remove(key) }
-                let epoch = self.previewCacheEpoch
-                do {
-                    let page = try await Bridge.chatEventPage(id: chat.id, cursor: nil,
-                        limit: ChatPaging.previewPageEvents, peer: peer, includeUsage: false)
-                    guard !Task.isCancelled, self.folderID == folderID,
-                          self.warmGeneration == generation,
-                          WorkSessionContext.shared.scope == owner.scope else { break }
-                    guard self.selected?.id != chat.id,
-                          !self.recentMessages.contains(key),
-                          self.previewCacheEpoch == epoch else { continue }
-                    let rows = try await self.previewProjector.project(page.events,
-                        backend: chat.backend, running: chat.running)
-                    guard !Task.isCancelled, self.folderID == folderID,
-                          self.warmGeneration == generation,
-                          WorkSessionContext.shared.scope == owner.scope else { break }
-                    guard self.selected?.id != chat.id,
-                          !self.recentMessages.contains(key),
-                          self.previewCacheEpoch == epoch else { continue }
-                    self.recentMessages.store(rows, for: key, speculative: true) { $0.estimatedBytes }
-                    DiagnosticsLog.note("chat preview prepared source=recent rows=\(rows.count) held=\(self.recentMessages.contains(key))")
-                    Self.warmPreviewMarkdown(self.recentMessages.peek(key))
-                } catch {
-                    continue
-                }
+                guard self.chats.contains(where: { $0.id == chat.id }) else { continue }
+                await self.warmConversationPreview(chat, in: folderID, source: .recent)
             }
         }
         #endif
@@ -1168,38 +1178,46 @@ final class ChatModel {
         let open = groupsOpen
         let toggled = toggledGroups
         if isShowingCachedTranscript {
-            let preview = recentMessagePreview
-            let key = PreviewFoldKey(revision: previewRevision, detail: detail, open: open, toggled: toggled)
-            if key != previewFoldKey {
-                previewFoldCache = ChatReplySplit.split(
-                    ChatTranscriptFold.fold(ChatImageGrouping.prepare(ChatAuthenticationFailure.presented(preview)), detail: detail, running: false) { open != toggled.contains($0) },
-                    cache: replySplitCache
-                )
-                previewFoldKey = key
-            }
-            return previewFoldCache
+            let key = PreviewFoldKey(generation: selectionGeneration, revision: previewRevision,
+                                     detail: detail, open: open, toggled: toggled)
+            if let preparedPreview, preparedPreview.key == key { return preparedPreview.rows }
+            let continuity = ChatFoldContinuity()
+            let replies = ChatReplySplit.Cache()
+            let rows = Self.foldTranscript(recentMessagePreview, detail: detail, running: false,
+                                           continuity: continuity, replies: replies) { open != toggled.contains($0) }
+            preparedPreview = PreparedPreview(key: key, rows: rows, continuity: continuity, replies: replies)
+            return rows
         }
         let pending = outgoing
         let rows = coalescedItems
         let key = FoldKey(display: displayKey, detail: detail, open: open, toggled: toggled)
         if key != foldKey {
-            if foldContinuityOwner != selectionGeneration {
-                foldContinuity.reset()
-                foldContinuityOwner = selectionGeneration
-            }
             let running = selected?.running == true
-            foldCache = ChatFoldContinuity.$current.withValue(foldContinuity) {
-                ChatTranscriptFold.fold(ChatImageGrouping.prepare(ChatAuthenticationFailure.presented(rows)),
-                                        detail: detail, running: running) {
-                    open != toggled.contains($0)
-                }
-            }
-            foldContinuity.finish()
-            if replySplitOwner != selectionGeneration {
-                replySplitCache.reset()
+            let preview = preparedPreview
+            preparedPreview = nil
+            // Keep the mounted rows and their grouping state only when the
+            // authoritative projection exactly matches this reading's preview.
+            if let preview, !running, savedCopy == nil,
+               preview.key == PreviewFoldKey(generation: selectionGeneration, revision: previewRevision,
+                                             detail: detail, open: open, toggled: toggled),
+               ChatDisplayItem.matchesPreview(recentMessagePreview, authoritative: rows) {
+                foldCache = preview.rows
+                foldContinuity = preview.continuity
+                foldContinuityOwner = selectionGeneration
+                replySplitCache = preview.replies
                 replySplitOwner = selectionGeneration
+            } else {
+                if foldContinuityOwner != selectionGeneration {
+                    foldContinuity.reset()
+                    foldContinuityOwner = selectionGeneration
+                }
+                if replySplitOwner != selectionGeneration {
+                    replySplitCache.reset()
+                    replySplitOwner = selectionGeneration
+                }
+                foldCache = Self.foldTranscript(rows, detail: detail, running: running,
+                                               continuity: foldContinuity, replies: replySplitCache) { open != toggled.contains($0) }
             }
-            foldCache = ChatReplySplit.split(foldCache, cache: replySplitCache)
             foldKey = key
         }
         var shown = pending.isEmpty ? foldCache : foldCache + pending
@@ -1211,7 +1229,18 @@ final class ChatModel {
         return shown
     }
 
-    @ObservationIgnored private let replySplitCache = ChatReplySplit.Cache()
+    private static func foldTranscript(_ rows: [ChatDisplayItem], detail: ChatDetail, running: Bool,
+                                       continuity: ChatFoldContinuity, replies: ChatReplySplit.Cache,
+                                       isOpen: (String) -> Bool) -> [ChatDisplayItem] {
+        let folded = ChatFoldContinuity.$current.withValue(continuity) {
+            ChatTranscriptFold.fold(ChatImageGrouping.prepare(ChatAuthenticationFailure.presented(rows)),
+                                    detail: detail, running: running, isOpen: isOpen)
+        }
+        continuity.finish()
+        return ChatReplySplit.split(folded, cache: replies)
+    }
+
+    @ObservationIgnored private var replySplitCache = ChatReplySplit.Cache()
     @ObservationIgnored private var replySplitOwner: UInt64?
 
     private(set) var groupsOpen = false
@@ -3949,7 +3978,7 @@ final class ChatModel {
     }
 
     @ObservationIgnored private var foldCache: [ChatDisplayItem] = []
-    @ObservationIgnored private let foldContinuity = ChatFoldContinuity()
+    @ObservationIgnored private var foldContinuity = ChatFoldContinuity()
     @ObservationIgnored private var foldContinuityOwner: UInt64?
     @ObservationIgnored private var foldKey: FoldKey?
 
@@ -4712,4 +4741,67 @@ final class AgentUpdateNotice {
     static let shared = AgentUpdateNotice()
     var message: String?
     var severity: Banner.Severity = .info
+}
+
+private extension ChatDisplayItem {
+    static func matchesPreview(_ preview: [Self], authoritative: [Self]) -> Bool {
+        guard preview.count == authoritative.count else { return false }
+        return preview.elementsEqual(authoritative) { $0 == $1 && $0.hasExactPreviewBytes(as: $1) }
+    }
+
+    private func hasExactPreviewBytes(as other: Self) -> Bool {
+        // Equatable checks row structure and scalars. Check strings separately
+        // because the renderer, copy actions and remote paths use their bytes.
+        guard part == nil, other.part == nil,
+              Self.sameUTF8(id, other.id), Self.sameUTF8(groupID, other.groupID),
+              Self.sameUTF8(sourceBackend, other.sourceBackend),
+              imageRowIDs.elementsEqual(other.imageRowIDs, by: Self.sameUTF8),
+              imageAttachments.elementsEqual(other.imageAttachments, by: Self.sameAttachmentBytes) else { return false }
+
+        switch (kind, other.kind) {
+        case let (.user(a), .user(b)), let (.thinking(a), .thinking(b)),
+             let (.failed(a), .failed(b)), let (.turnSeparator(a), .turnSeparator(b)):
+            return Self.sameUTF8(a, b)
+        case let (.assistant(a, backendA), .assistant(b, backendB)):
+            return Self.sameUTF8(a, b) && Self.sameUTF8(backendA, backendB)
+        case let (.handoff(agentA, briefA), .handoff(agentB, briefB)):
+            return Self.sameUTF8(agentA, agentB) && Self.sameUTF8(briefA, briefB)
+        case let (.tool(a), .tool(b)):
+            return Self.sameUTF8(a.callId, b.callId) && Self.sameUTF8(a.verb, b.verb)
+                && Self.sameUTF8(a.target, b.target) && Self.sameUTF8(a.detail, b.detail)
+                && a.snippet.elementsEqual(b.snippet, by: Self.sameUTF8)
+        case let (.edit(a), .edit(b)):
+            return Self.sameUTF8(a.path, b.path) && Self.sameUTF8(a.patch, b.patch)
+        case let (.changes(a), .changes(b)):
+            return Self.sameUTF8(a.id, b.id) && a.files.elementsEqual(b.files) {
+                Self.sameUTF8($0.path, $1.path) && $0.patches.elementsEqual($1.patches, by: Self.sameUTF8)
+            }
+        case let (.attachment(a), .attachment(b)):
+            return Self.sameAttachmentBytes(a, b)
+        case let (.plan(a), .plan(b)):
+            return a.elementsEqual(b) { Self.sameUTF8($0.text, $1.text) && Self.sameUTF8($0.status, $1.status) }
+        case let (.usage(_, _, a), .usage(_, _, b)):
+            return a?.bitPattern == b?.bitPattern
+        default:
+            // Approval, question, and folded group payloads use the live fold.
+            return false
+        }
+    }
+
+    private static func sameAttachmentBytes(_ lhs: ChatAttachment, _ rhs: ChatAttachment) -> Bool {
+        sameUTF8(lhs.id, rhs.id) && sameUTF8(lhs.name, rhs.name)
+            && sameUTF8(lhs.mediaType, rhs.mediaType) && sameUTF8(lhs.toolCallId, rhs.toolCallId)
+    }
+
+    private static func sameUTF8(_ lhs: String?, _ rhs: String?) -> Bool {
+        guard let lhs, let rhs else { return lhs == nil && rhs == nil }
+        let contiguous: Bool? = lhs.utf8.withContiguousStorageIfAvailable { left in
+            rhs.utf8.withContiguousStorageIfAvailable { right in
+                guard left.count == right.count else { return false }
+                if left.baseAddress == right.baseAddress || left.isEmpty { return true }
+                return memcmp(left.baseAddress!, right.baseAddress!, left.count) == 0
+            }
+        } ?? nil
+        return contiguous ?? lhs.utf8.elementsEqual(rhs.utf8)
+    }
 }

@@ -79,6 +79,7 @@ struct RootView: View {
     @State private var desktopTurnReviews: [String: ChatTurnReview] = [:]
     @State private var desktopCommitReviews: [String: String] = [:]
     @State private var workspaceBrowserURLs: [String: String] = [:]
+    @State private var browserRetention = BrowserPaneRetention<BrowserPaneIdentity>()
     @State private var columnVisibilityChoice: NavigationSplitViewVisibility = .all
     @State private var sidebarWidth = StoredWidth.read(StoredWidth.sidebar, default: ShellMetrics.sidebarDefault)
     @State private var columnDrag = ShellColumnDrag()
@@ -196,6 +197,7 @@ struct RootView: View {
                 desktopTurnReviews = desktopTurnReviews.filter { incoming.contains($0.key) }
                 desktopCommitReviews = desktopCommitReviews.filter { incoming.contains($0.key) }
                 workspaceBrowserURLs = workspaceBrowserURLs.filter { incoming.contains($0.key) }
+                browserRetention.discard { !incoming.contains($0.workspaceID) }
                 simulatorRequests = simulatorRequests.filter { incoming.contains($0.key) }
                 desktopTerminalRequests = desktopTerminalRequests.filter { incoming.contains($0.key) }
                 resolvePendingDesktopOpen()
@@ -364,7 +366,7 @@ struct RootView: View {
         case "click":
             TranscriptProbe.shared.noteClick()
             let index = parts.count > 1 ? Int(parts[1]) ?? 0 : 0
-            let rows = Array(visibleChatEntries.prefix(chatListLimit))
+            let rows = visibleChatPage.entries
             guard rows.indices.contains(index) else { return }
             openChatEntry(rows[index])
         case "workspace":
@@ -556,6 +558,7 @@ struct RootView: View {
         }
         .task(id: WorkSessionContext.shared.scope) {
             workspaceBrowserURLs = [:]
+            browserRetention = BrowserPaneRetention()
             simulatorRequests = [:]
             desktopTerminalRequests = [:]
             desktopActionError = nil
@@ -682,8 +685,14 @@ struct RootView: View {
                 await model.load()
             }
             #if os(macOS)
-            .background { SidebarChatPrewarm(chat: chat, folders: workspaces.folders) }
+            .background {
+                SidebarChatPrewarm(chat: chat, workspaces: workspaces, folders: workspaces.folders,
+                                   activeFolderID: route.workspaceID, chatIsOpen: route.workspaceSection == .chat)
+            }
             #endif
+            .onChange(of: currentBrowserPane, initial: true) { _, pane in
+                if let pane, canRetainBrowserPane(pane) { browserRetention.remember(pane) }
+            }
             .onChange(of: route) { _, next in
                 DiagnosticsLog.note("screen \(next.diagnosticName)")
                 if case let .workspace(id: id, section: .chat) = next, desktopWorkbench.needsActivation(in: id) {
@@ -705,6 +714,7 @@ struct RootView: View {
                 syncRouteToFront(front)
             }
             .onChange(of: workspaces.connectedRemotePeerKeys) { _, peers in
+                browserRetention.discard { pane in pane.peer.map { !peers.contains($0) } ?? false }
                 machines.syncConnectedPeers(peers)
             }
             .onChange(of: account.syncGeneration) { _, _ in
@@ -723,6 +733,8 @@ struct RootView: View {
             }
             #if os(macOS)
             .task(id: WorkSessionContext.shared.generation) {
+                let generation = WorkSessionContext.shared.generation
+                browserRetention.discard { $0.sessionGeneration != generation }
                 ssh.deactivate()
                 sshSessions.deactivate()
                 let library = SSHLibraryModel(ownerScope: WorkSessionContext.shared.scope)
@@ -1704,11 +1716,12 @@ struct RootView: View {
                     .padding(.top, chromeHeaderInset)
             }
             .overlay(alignment: .trailing) {
-                if let id = chatFolder, !desktopWorkbench.state(in: id).tabs.isEmpty {
+                let browserPanes = browserRetention.mounted(current: currentBrowserPane, mayRetain: canRetainBrowserPane)
+                if !browserPanes.isEmpty || workbenchFolder != nil {
                     DesktopWorkbenchPanel(resize: workbenchResize, preferred: $browserPaneWidth,
                                           cap: { maximumWorkbenchWidth }, isVisible: showsWorkspaceCompanion,
                                           dividerTopInset: hasDockedWorkbench ? chromeHeaderInset : 0) {
-                        workspaceCompanionPane
+                        workspaceCompanionPane(browserPanes: browserPanes)
                             .background {
                                 Theme.sidebar.padding(.top, hasDockedWorkbench ? chromeHeaderInset : 0)
                             }
@@ -1765,32 +1778,84 @@ struct RootView: View {
             desktopTurnReviews[workspaceID] = nil
             desktopCommitReviews[workspaceID] = nil
         }
-        if tool == .browser { workspaceBrowserURLs[workspaceID] = nil }
+        if tool == .browser {
+            browserRetention.discard { $0.workspaceID == workspaceID }
+            workspaceBrowserURLs[workspaceID] = nil
+        }
         if tool == .simulator { simulatorRequests[workspaceID] = nil }
         if tool == .terminal { desktopTerminalRequests[workspaceID] = nil }
     }
 
-    @ViewBuilder private var workspaceCompanionPane: some View {
-        if let id = chatFolder,
-           let folder = workspaces.folders.first(where: { $0.id == id }) {
-            let state = desktopWorkbench.state(in: id)
-            VStack(spacing: 0) {
+    private struct BrowserPaneIdentity: Hashable {
+        let workspaceID: String
+        let owner: WorkReference?
+        let peer: String?
+        let sessionGeneration: UInt64
+    }
+
+    private var workbenchFolder: WorkspaceFolder? {
+        guard let id = chatFolder, !desktopWorkbench.state(in: id).tabs.isEmpty else { return nil }
+        return workspaces.folders.first { $0.id == id }
+    }
+
+    private var currentBrowserPane: BrowserPaneIdentity? {
+        guard supportsWorkspaceBrowser, let folder = workbenchFolder,
+              desktopWorkbench.state(in: folder.id).tabs.contains(.browser) else { return nil }
+        return browserPaneIdentity(in: folder.id)
+    }
+
+    private func browserPaneIdentity(in workspaceID: String) -> BrowserPaneIdentity {
+        BrowserPaneIdentity(workspaceID: workspaceID, owner: WorkViewedChange.owner(folderID: workspaceID),
+                            peer: WorkDestinationResolver.route(folderID: workspaceID).peer,
+                            sessionGeneration: WorkSessionContext.shared.generation)
+    }
+
+    private func canRetainBrowserPane(_ pane: BrowserPaneIdentity) -> Bool {
+        guard pane.owner != nil, pane == browserPaneIdentity(in: pane.workspaceID),
+              workspaces.folders.contains(where: { $0.id == pane.workspaceID }),
+              desktopWorkbench.state(in: pane.workspaceID).tabs.contains(.browser) else { return false }
+        return pane.peer.map { workspaces.connectedRemotePeerKeys.contains($0) } ?? true
+    }
+
+    private func workspaceCompanionPane(browserPanes: [BrowserPaneIdentity]) -> some View {
+        let folder = workbenchFolder
+        let browserWorkspaceID = supportsWorkspaceBrowser ? folder?.id : nil
+        let state = folder.map { desktopWorkbench.state(in: $0.id) } ?? DesktopWorkbenchState()
+        return VStack(spacing: 0) {
+            if let id = folder?.id {
                 DesktopWorkbenchBar(state: state,
                     open: { openWorkbench($0, in: id) },
                     close: { closeWorkbench($0, in: id) },
                     hide: { hideWorkbench() })
-                ZStack {
-                    ForEach(state.tabs) { tool in
+            }
+            ZStack {
+                if let folder {
+                    ForEach(state.tabs.filter { $0 != .browser }) { tool in
                         let active = showsWorkspaceCompanion && state.selected == tool
                         workbenchContent(tool, folder: folder, active: active)
                             .environment(\.desktopChromeJoined, false)
-                            .id(tool == .inspector ? nil : id)
+                            .id(tool == .inspector ? nil : folder.id)
                             .retainedPane(isActive: active)
                             .opacity(active ? 1 : 0)
                             .allowsHitTesting(active)
                             .accessibilityHidden(!active)
                             .zIndex(active ? 1 : 0)
                     }
+                }
+                ForEach(browserPanes, id: \.self) { pane in
+                    let active = showsWorkspaceBrowser && browserWorkspaceID == pane.workspaceID
+                    ProjectBrowserView(workspaceID: pane.workspaceID, initialURL: workspaceBrowserURLs[pane.workspaceID] ?? "",
+                                       allowsExternalNavigation: true, isSurfaceVisible: active,
+                                       isParked: browserWorkspaceID != pane.workspaceID) {
+                        if workspaceBrowserURLs[pane.workspaceID] != $0 { workspaceBrowserURLs[pane.workspaceID] = $0 }
+                    }
+                    .environment(\.desktopChromeJoined, false)
+                    .retainedPane(isActive: active)
+                    .opacity(active ? 1 : 0)
+                    .allowsHitTesting(active)
+                    .accessibilityHidden(!active)
+                    .disabled(!active)
+                    .zIndex(active ? 1 : 0)
                 }
             }
         }
@@ -1806,9 +1871,7 @@ struct RootView: View {
                     desktopCommitReviews[folder.id] = nil
                 })
         case .browser:
-            ProjectBrowserView(workspaceID: folder.id, initialURL: workspaceBrowserURLs[folder.id] ?? "", allowsExternalNavigation: true, isSurfaceVisible: active) {
-                workspaceBrowserURLs[folder.id] = $0
-            }
+            EmptyView()
         case .simulator:
             SimulatorInspector(workspaceID: folder.id, isActive: active,
                 request: Binding(get: { simulatorRequests[folder.id] }, set: { simulatorRequests[folder.id] = $0 }))
@@ -2458,21 +2521,21 @@ struct RootView: View {
         }
     }
 
-    private var visibleChatEntries: [SidebarChatEntry] {
-        SidebarProjectsLayout.chatEntries(
+    private var visibleChatPage: SidebarChatPage {
+        SidebarProjectsLayout.chatPage(
             folders: workspaces.folders,
-            chats: { folder in
-                chat.sidebarChats(in: folder.id).filter { !chat.isUntouched($0, in: folder.id) }
-            },
+            chats: { chat.sidebarChats(in: $0.id) },
             query: projectsFilter,
-            sort: .recent
-        )
+            limit: chatListLimit
+        ) { conversation, folder in
+            !chat.isUntouched(conversation, in: folder.id)
+        }
     }
 
     @ViewBuilder
     private var projectsChatCentricList: some View {
-        let entries = visibleChatEntries
-        if entries.isEmpty {
+        let page = visibleChatPage
+        if page.entries.isEmpty {
             Text(projectsFilter.isEmpty
                  ? L10n.text("apple.rootview.no_chats_yet.269208e4")
                  : L10n.text("common.sidebar.no_matching_chats"))
@@ -2481,9 +2544,8 @@ struct RootView: View {
                 .padding(.horizontal, Theme.Space.m)
                 .padding(.vertical, 6)
         } else {
-            let shown = Array(entries.prefix(chatListLimit))
             LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(SidebarProjectsLayout.dayGroups(shown)) { group in
+                ForEach(SidebarProjectsLayout.dayGroups(page.entries)) { group in
                     let collapsed = collapsedChatDays.contains(group.id)
                     SidebarChatDayHeader(
                         title: chatDayTitle(group.day),
@@ -2504,8 +2566,8 @@ struct RootView: View {
                         }
                     }
                 }
-                if entries.count > shown.count {
-                    let more = min(SidebarProjectsLayout.chatPageSize, entries.count - shown.count)
+                if page.totalCount > page.entries.count {
+                    let more = min(SidebarProjectsLayout.chatPageSize, page.totalCount - page.entries.count)
                     SidebarShowMoreRow(title: L10n.text("apple.rootview.show_0_more.b91c3640", "\(more)")) {
                         chatListLimit += SidebarProjectsLayout.chatPageSize
                     }
@@ -2532,7 +2594,7 @@ struct RootView: View {
 
     private func stepChatList(_ step: Int) -> Bool {
         guard projectsDisplay == .byChat, step == -1 || step == 1 else { return false }
-        let shown = Array(visibleChatEntries.prefix(chatListLimit))
+        let shown = visibleChatPage.entries
         let rows = SidebarProjectsLayout.dayGroups(shown).flatMap { group in
             collapsedChatDays.contains(group.id) ? [] : group.entries
         }
@@ -2555,7 +2617,7 @@ struct RootView: View {
         chatWarmTask = Task {
             for entry in nearby {
                 guard !Task.isCancelled else { return }
-                await chat.warmConversationPreview(entry.conversation, in: entry.folder.id)
+                await chat.warmConversationPreview(entry.conversation, in: entry.folder.id, source: .nearby)
             }
         }
         return true
@@ -5116,7 +5178,7 @@ private struct ChatSidebarConversationRow: View {
         .onHover { isHovering = $0 }
         .task(id: isHovering && !isSelected) {
             guard isHovering, !isSelected else { return }
-            do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
+            do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
             guard !Task.isCancelled else { return }
             await warmPreview()
         }
@@ -5500,22 +5562,45 @@ private struct PendingPullOpen: Identifiable {
 #if os(macOS)
 private struct SidebarChatPrewarm: View {
     let chat: ChatModel
+    let workspaces: WorkspacesModel
     let folders: [WorkspaceFolder]
+    let activeFolderID: String?
+    let chatIsOpen: Bool
+
+    private struct Request: Hashable {
+        let model: ObjectIdentifier
+        let session: UInt64
+        let targets: [String]
+    }
 
     var body: some View {
         let targets = SidebarProjectsLayout.previewTargets(
-            folders: folders.filter { !$0.isRemote },
-            limit: ChatRecentMessages<ChatDisplayItem>.conversationLimit - 12,
-            perFolder: ChatRecentMessages<ChatDisplayItem>.perFolderLimit,
+            folders: folders.filter { !$0.isRemote && $0.id != activeFolderID },
+            limit: 12,
+            perFolder: 2,
             chats: { chat.sidebarChats(in: $0.id) }
         ) { conversation, folder in
             !chat.isUnused(conversation, in: folder.id)
         }
+        let model = ObjectIdentifier(chat)
+        let session = WorkSessionContext.shared.generation
+        let folder = folders.first { $0.id == activeFolderID }
+        let active = chatIsOpen ? nil : folder?.id
+        let local = folder.flatMap { $0.isRemote || $0.isGeneral ? nil : $0.id }
         Color.clear
             .frame(width: 0, height: 0)
             .accessibilityHidden(true)
-            .task(id: targets.map(\.id)) {
+            .task(id: Request(model: model, session: session, targets: targets.map(\.id))) {
                 await chat.warmSidebarChats(targets)
+            }
+            .task(id: active.map { Request(model: model, session: session, targets: [$0]) }) {
+                guard let active else { return }
+                await chat.warmActiveProject(active)
+            }
+            .task(id: local.map { Request(model: model, session: session, targets: [$0]) }, priority: .utility) {
+                guard let local else { return }
+                do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
+                await workspaces.warmRootTree(for: local)
             }
     }
 }

@@ -8,7 +8,8 @@ enum ChatHistoryWindow {
     static let collapsedLimit = 5
     static let inlineLimit = 10
 
-    static func previews<Item>(in items: [Item], limit: Int, isSelected: (Item) -> Bool) -> [Item] {
+    static func previews<Items: Sequence>(in items: Items, limit: Int,
+                                         isSelected: (Items.Element) -> Bool) -> [Items.Element] {
         items.prefix(max(0, limit)).filter { !isSelected($0) }
     }
 

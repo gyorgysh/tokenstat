@@ -165,8 +165,8 @@ struct PhoneHeatmap: View {
         let ramp = Self.heatPalette
         let marked = focus
         return ZStack(alignment: .topLeading) {
-            HeatmapCellsCanvas(rows: calendar.rows, cell: cell, gap: gap,
-                               corner: corner, palette: ramp)
+            HeatmapCells(rows: calendar.rows, columns: calendar.weeks, cell: cell,
+                         gap: gap, corner: corner, palette: ramp)
                 .equatable()
             if let marked {
                 let ring = marked.rect.insetBy(dx: -2, dy: -2)

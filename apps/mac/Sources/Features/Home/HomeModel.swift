@@ -39,6 +39,7 @@ enum ActivityScope: String, CaseIterable, Identifiable, Sendable {
 @MainActor
 final class HomeModel {
     private(set) var calendar: ActivityCalendar?
+    private var calendarDays: [HeatCell] = []
 
     var scope: ActivityScope = ActivityScope(rawValue: UserDefaults.standard.string(forKey: "activity.scope") ?? "") ?? .allMachines {
         didSet { UserDefaults.standard.set(scope.rawValue, forKey: "activity.scope") }
@@ -108,11 +109,6 @@ final class HomeModel {
         return Money(micros: Int64(clamping: micros), estimated: false, complete: true)
     }
 
-    private var calendarDays: [HeatCell] {
-        guard let calendar else { return [] }
-        return calendar.rows.flatMap { $0.compactMap { $0 } }.sorted { $0.date < $1.date }
-    }
-
     func load(quiet: Bool = false, refreshAccountGrid: Bool = false) async {
         let soft = quiet && calendar != nil
         if soft {
@@ -139,6 +135,9 @@ final class HomeModel {
             )
             let grid = try await calendar
             guard !Task.isCancelled, generation == calendarGeneration, scope == requestedScope else { return }
+            if grid?.rows != self.calendar?.rows {
+                calendarDays = grid?.rows.flatMap { $0.compactMap { $0 } }.sorted { $0.date < $1.date } ?? []
+            }
             self.calendar = grid
             EcosystemPublisher.publish(calendar: grid, lease: ecosystemLease)
             hasConfirmedEmptyActivity = grid == nil

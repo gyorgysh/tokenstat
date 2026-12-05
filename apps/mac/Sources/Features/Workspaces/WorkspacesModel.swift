@@ -202,6 +202,23 @@ final class WorkspacesModel {
 
     private(set) var tree: [String: [TreeEntry]] = [:]
     var expandedDirectories: Set<String> = []
+    private struct RootTreeRead {
+        let id = UUID()
+        let scope: WorkReference.Scope?
+        let task: Task<[TreeEntry], Error>
+    }
+    @ObservationIgnored private var rootTreeReads: [String: RootTreeRead] = [:]
+    private struct WarmRoot {
+        let workspaceID: String
+        let scope: WorkReference.Scope?
+        let entries: [TreeEntry]
+        let expires: ContinuousClock.Instant
+
+        func matches(_ workspaceID: String, scope: WorkReference.Scope?) -> Bool {
+            self.workspaceID == workspaceID && self.scope == scope && .now < expires
+        }
+    }
+    @ObservationIgnored private var warmRoot: WarmRoot?
 
     var stagedSelection: [String: Set<String>] = [:]
     var commitMessage: [String: String] = [:]
@@ -1266,14 +1283,51 @@ final class WorkspacesModel {
     }
 
     func loadTree(_ path: String, in workspaceID: String) async {
+        let scope = WorkSessionContext.shared.scope
         do {
-            tree[Self.treeKey(workspaceID, path)] = try await Bridge.workspaceTree(
-                id: workspaceID, path: path
-            )
+            let entries: [TreeEntry]
+            if path.isEmpty, let warmRoot, warmRoot.matches(workspaceID, scope: scope) {
+                self.warmRoot = nil
+                entries = warmRoot.entries
+            } else if path.isEmpty {
+                entries = try await readRootTree(workspaceID, scope: scope)
+            } else {
+                entries = try await Bridge.workspaceTree(id: workspaceID, path: path)
+            }
+            guard !Task.isCancelled, WorkSessionContext.shared.scope == scope else { return }
+            tree[Self.treeKey(workspaceID, path)] = entries
             errorMessage = nil
         } catch {
+            guard !Task.isCancelled, WorkSessionContext.shared.scope == scope else { return }
             errorMessage = error.localizedDescription
         }
+    }
+
+    /// Keep at most one unopened local root ready. A visible Files view can
+    /// join the same read, and a speculative failure stays out of the banner.
+    func warmRootTree(for workspaceID: String) async {
+        let scope = WorkSessionContext.shared.scope
+        guard !Task.isCancelled, let folder = selected, folder.id == workspaceID,
+              folder.exists, !folder.isRemote, rootTreeReads.isEmpty,
+              children(of: "", in: workspaceID) == nil,
+              warmRoot?.matches(workspaceID, scope: scope) != true else { return }
+        guard let entries = try? await readRootTree(workspaceID, scope: scope, priority: .utility),
+              !Task.isCancelled, WorkSessionContext.shared.scope == scope,
+              selectedID == workspaceID, children(of: "", in: workspaceID) == nil else { return }
+        warmRoot = WarmRoot(workspaceID: workspaceID, scope: scope, entries: entries, expires: .now + .seconds(30))
+    }
+
+    private func readRootTree(_ workspaceID: String, scope: WorkReference.Scope?,
+                              priority: TaskPriority? = nil) async throws -> [TreeEntry] {
+        if let read = rootTreeReads[workspaceID], read.scope == scope { return try await read.task.value }
+        let read = RootTreeRead(scope: scope, task: Task(priority: priority) {
+            try await Bridge.workspaceTree(id: workspaceID)
+        })
+        rootTreeReads[workspaceID] = read
+        defer {
+            if rootTreeReads[workspaceID]?.id == read.id { rootTreeReads.removeValue(forKey: workspaceID) }
+        }
+        return try await read.task.value
     }
 
     func refreshTree() async {

@@ -25,11 +25,16 @@ struct PickerChoice<Value: Hashable>: Identifiable {
 
     var id: Value { value }
 
-    func matches(_ query: String) -> Bool {
+    static func filtered(_ choices: [Self], query: String, section: String) -> [Self] {
         let words = query.split(whereSeparator: \.isWhitespace)
-        guard !words.isEmpty else { return true }
-        let haystack = [label, detail ?? "", section].joined(separator: " ")
-        return words.allSatisfy { haystack.localizedCaseInsensitiveContains($0) }
+        if words.isEmpty {
+            return section.isEmpty ? choices : choices.filter { $0.section == section }
+        }
+        return choices.filter { choice in
+            guard section.isEmpty || choice.section == section else { return false }
+            let haystack = [choice.label, choice.detail ?? "", choice.section].joined(separator: " ")
+            return words.allSatisfy { haystack.localizedCaseInsensitiveContains($0) }
+        }
     }
 }
 
@@ -337,8 +342,10 @@ struct PickerOptionList<Value: Hashable>: View {
 
     @ViewBuilder
     private var listBody: some View {
+        let section = activeSection
+        let rows = PickerChoice.filtered(choices, query: query, section: section)
         Group {
-            if filtered.isEmpty {
+            if rows.isEmpty {
                 VStack(spacing: Theme.Space.xs) {
                     Text(query.isEmpty ? emptyMessage : L10n.text("apple.searchablepicker.nothing_matches.965b516d"))
                         .font(Theme.callout)
@@ -353,18 +360,18 @@ struct PickerOptionList<Value: Hashable>: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 2) {
-                        ForEach(Array(sections.enumerated()), id: \.element.0) { index, group in
-                            let (section, rows) = group
-                            if !section.isEmpty, activeSection.isEmpty {
+                        ForEach(Array(sections(for: rows).enumerated()), id: \.element.0) { index, group in
+                            let (heading, choices) = group
+                            if !heading.isEmpty, section.isEmpty {
                                 if index > 0 {
                                     ThemeRule().padding(.top, Theme.Space.xs)
                                 }
                                 PickerSectionHeading(
-                                    title: section,
-                                    value: sectionValue?(section)
+                                    title: heading,
+                                    value: sectionValue?(heading)
                                 )
                             }
-                            ForEach(rows) { choice in
+                            ForEach(choices) { choice in
                                 row(choice)
                             }
                         }
@@ -588,16 +595,10 @@ struct PickerOptionList<Value: Hashable>: View {
         return sectionTabs.contains(selectedSection) ? selectedSection : sectionTabs[0]
     }
 
-    private var filtered: [PickerChoice<Value>] {
-        choices.filter {
-            $0.matches(query) && (activeSection.isEmpty || $0.section == activeSection)
-        }
-    }
-
-    private var sections: [(String, [PickerChoice<Value>])] {
+    private func sections(for choices: [PickerChoice<Value>]) -> [(String, [PickerChoice<Value>])] {
         var order: [String] = []
         var grouped: [String: [PickerChoice<Value>]] = [:]
-        for choice in filtered {
+        for choice in choices {
             if grouped[choice.section] == nil {
                 order.append(choice.section)
                 grouped[choice.section] = []
@@ -608,29 +609,23 @@ struct PickerOptionList<Value: Hashable>: View {
     }
 
     private func submit() {
-        guard !filtered.isEmpty else { return }
-        if stepped, query.trimmingCharacters(in: .whitespaces).isEmpty {
-            if let current = filtered.first(where: { isSelected($0.value) }) ?? filtered.first {
-                choose(current)
-            }
+        let section = activeSection
+        let matches = PickerChoice.filtered(choices, query: query, section: section)
+        guard let first = matches.first else { return }
+        let exactQuery = query.lowercased().trimmingCharacters(in: .whitespaces)
+        if stepped, exactQuery.isEmpty {
+            choose(matches.first { isSelected($0.value) } ?? first)
             return
         }
-        if let exact = filtered.first(where: { $0.matches(query) && $0.label.lowercased() == query.lowercased().trimmingCharacters(in: .whitespaces) }) {
+        if let exact = matches.first(where: { $0.label.lowercased() == exactQuery }) {
             choose(exact)
             return
         }
-        if !activeSection.isEmpty, let first = filtered.first {
-            choose(first)
+        if section.isEmpty, first.section.lowercased().contains("agent"),
+           let nonAgent = matches.first(where: { !$0.section.lowercased().contains("agent") }) {
+            choose(nonAgent)
             return
         }
-        let sectionsInOrder = sections
-        if sectionsInOrder.count > 1,
-           let nonAgent = sectionsInOrder.first(where: { !$0.0.lowercased().contains("agent") }),
-           let first = nonAgent.1.first {
-            choose(first)
-            return
-        }
-        guard let first = filtered.first else { return }
         choose(first)
     }
 }

@@ -86,12 +86,6 @@ struct WorkspacesView: View {
             // Retain the terminal view while chats and other destinations change the project selection.
             if isActive { lastVisibleFolderID = selected }
         }
-        .task(id: isActive ? folder?.id : nil) {
-            guard isActive, let id = folder?.id else { return }
-            try? await Task.sleep(for: .milliseconds(350))
-            guard !Task.isCancelled else { return }
-            await chat.warmWorkspacePreviews(id)
-        }
         #endif
     }
 
@@ -135,7 +129,7 @@ struct WorkspacesView: View {
         return ViewThatFits(in: .horizontal) {
             HStack(spacing: Theme.Space.m) {
                 title.fixedSize()
-                HostStatsStrip(peer: peer, online: !stale, inline: true)
+                HostStatsStrip(peer: peer, online: !stale, inline: true, isActive: isActive)
                     .fixedSize(horizontal: true, vertical: false)
                 Spacer(minLength: 0)
                 controls
@@ -148,9 +142,9 @@ struct WorkspacesView: View {
         }
         .padding(.horizontal, Theme.Space.m)
         .frame(minHeight: 48)
-        .task(id: "\(peer)-\(!stale)") {
-            guard !stale else { return }
-            if let screen = try? await Bridge.peerCanShowScreen(peer) {
+        .task(id: isActive && !stale ? peer : nil) {
+            guard isActive, !stale else { return }
+            if let screen = try? await Bridge.peerCanShowScreen(peer), !Task.isCancelled {
                 ownerShowsScreen[peer] = screen
             }
         }

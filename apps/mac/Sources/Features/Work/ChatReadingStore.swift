@@ -62,6 +62,9 @@ final class ChatReadingStore {
     private let defaults: UserDefaults
     private let key = "chat.reading.v1"
     private let capacity = 300
+    private let byteLimit = 512 * 1024
+
+    private var cached: (data: Data, marks: [String: ChatReadingMark])?
 
     private struct Envelope: Codable {
         let version: Int
@@ -132,9 +135,17 @@ final class ChatReadingStore {
     }
 
     private func read() -> [String: ChatReadingMark] {
-        guard let data = defaults.data(forKey: key), data.count <= 512 * 1024,
-              let stored = try? JSONDecoder().decode(Envelope.self, from: data),
-              stored.version == 1 else { return [:] }
+        guard let data = defaults.data(forKey: key), data.count <= byteLimit else {
+            cached = nil
+            return [:]
+        }
+        if let cached, cached.data == data { return cached.marks }
+        guard let stored = try? JSONDecoder().decode(Envelope.self, from: data),
+              stored.version == 1 else {
+            cached = nil
+            return [:]
+        }
+        cached = (data, stored.marks)
         return stored.marks
     }
 
@@ -146,5 +157,6 @@ final class ChatReadingStore {
         }
         guard let data = try? JSONEncoder().encode(Envelope(version: 1, marks: kept)) else { return }
         defaults.set(data, forKey: key)
+        cached = data.count <= byteLimit ? (data, kept) : nil
     }
 }

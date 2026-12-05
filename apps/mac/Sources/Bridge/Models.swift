@@ -2108,6 +2108,7 @@ struct WorkspaceFolder: Codable, Sendable, Hashable, Identifiable {
     var machineLabel: String?
     var teamOrganizations: [String]?
     var general: Bool? = nil
+    var gitStatusPending: Bool? = nil
 
     var changeCount: Int { git?.files.count ?? 0 }
     var isGeneral: Bool { general == true }
@@ -2121,6 +2122,7 @@ struct WorkspaceFolder: Codable, Sendable, Hashable, Identifiable {
     var subtitle: String? {
         guard !isGeneral else { return nil }
         guard exists else { return L10n.text("apple.models.folder_missing.f06c68a6") }
+        guard gitStatusPending != true else { return nil }
         guard let git, git.isRepo else { return L10n.text("apple.models.not_a_git_repo.86308fef") }
         var parts: [String] = []
         if let branch = git.branch, !branch.isEmpty {

@@ -104,17 +104,30 @@ struct ClientRootView: View {
     @State private var windowWidth: CGFloat = 0
 
     @State private var sessionModels = ClientSessionModels()
+    @State private var hostPrewarmNetworkRevision: UInt64 = 0
 
-    private func prewarmSavedHost() {
+    private struct SavedHostPrewarm: Hashable {
+        let scope: WorkReference.Scope
+        let generation: UInt64
+        let networkRevision: UInt64
+        let directory: ClientMachineDirectoryInput
+    }
+
+    private var savedHostPrewarm: SavedHostPrewarm? {
         guard account.signedIn, let signed = account.account,
-              let scope = WorkSessionContext.shared.scope else { return }
-        let workspaces = sessionModels.models(for: scope).workspaces
-        Task {
-            await BridgeLaunch.wait()
-            guard !Task.isCancelled, scope == WorkSessionContext.shared.scope else { return }
-            await workspaces.refresh(account: signed)
-            await workspaces.autoConnectLastHost()
-        }
+              let scope = WorkSessionContext.shared.scope else { return nil }
+        return SavedHostPrewarm(scope: scope, generation: WorkSessionContext.shared.generation,
+                                networkRevision: hostPrewarmNetworkRevision,
+                                directory: ClientMachineDirectoryInput(account: signed))
+    }
+
+    private func prewarmSavedHost(_ request: SavedHostPrewarm) async {
+        await BridgeLaunch.wait()
+        guard !Task.isCancelled, savedHostPrewarm == request else { return }
+        let workspaces = sessionModels.models(for: request.scope).workspaces
+        await workspaces.refresh(directory: request.directory)
+        guard !Task.isCancelled, savedHostPrewarm == request else { return }
+        await workspaces.autoConnectLastHost()
     }
 
     @State private var layoutHandoff: WorkMobileRoute?
@@ -210,7 +223,8 @@ struct ClientRootView: View {
     }
 
     private var rootLifecycle: some View {
-        rootSurface
+        let prewarm = savedHostPrewarm
+        return rootSurface
         .task {
             SetupTourPreferences.noteLaunch()
             ClientReviewPrompt.noteLaunch()
@@ -341,9 +355,10 @@ struct ClientRootView: View {
             navigation.restoreRoute(visibleTabs: tabCustomization.visibleTabs,
                 notificationPending: notificationOpen.request != nil || ecosystemNavigation.hasRequestedNavigation)
             openEcosystemDestination()
-            prewarmSavedHost()
         }
-        .onChange(of: account.account?.machines) { _, _ in prewarmSavedHost() }
+        .task(id: prewarm) {
+            if let prewarm { await prewarmSavedHost(prewarm) }
+        }
         .onContinueUserActivity("ai.tokenstat.open") { activity in
             if let value = activity.userInfo?["url"] as? String, let url = URL(string: value) { ecosystemNavigation.receive(url) }
         }
@@ -371,13 +386,12 @@ struct ClientRootView: View {
             }
             guard signedIn, let signed = account.account else { return }
             Task { await store.finishPendingIntent(with: signed) }
-            prewarmSavedHost()
         }
         .onReceive(NotificationCenter.default.publisher(for: .connectivityRestored)) { _ in
             connection.reset()
             Task { await account.load() }
             Task { await Bridge.nudgeTunnel(reconnect: true) }
-            prewarmSavedHost()
+            hostPrewarmNetworkRevision &+= 1
         }
         .onChange(of: scenePhase) { _, phase in
             sessionModels.models(for: WorkSessionContext.shared.scope).ssh.setForeground(phase == .active)

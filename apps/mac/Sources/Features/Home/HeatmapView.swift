@@ -5,6 +5,7 @@
 // "tokenstat" is a trademark of pueev OU. See TRADEMARK.md.
 
 import SwiftUI
+import Metal
 
 /// The activity grid: a year of days, a column per week.
 ///
@@ -17,8 +18,8 @@ import SwiftUI
 /// that had events, so anything that packs them together draws a plausible
 /// calendar with every date in the wrong place.
 ///
-/// Drawing is a single `Canvas` (~370 cells in one layer) rather than one
-/// SwiftUI view per day. A view-per-cell grid re-laid out on every scroll
+/// Drawing is a single layer (~370 cells) rather than one SwiftUI view per
+/// day. A view-per-cell grid re-laid out on every scroll
 /// frame and each cell carried its own `GeometryReader` for the hover
 /// popover, which is what made Home lag when the pointer was over the card.
 /// Hit testing, hover, and the popover anchor are one overlay that maps a
@@ -126,17 +127,17 @@ struct HeatmapView: View {
         }
     }
 
-    /// The year of squares as one canvas, plus a thin hit layer for hover and
+    /// The year of squares as one surface, plus a thin hit layer for hover and
     /// click. Accessibility is rebuilt as a flat list of days so VoiceOver does
     /// not need a view per cell either.
     private func grid(layout: GridLayout) -> some View {
         let heat = Theme.heat
         let corner = cellCorner
         return ZStack(alignment: .topLeading) {
-            HeatmapCellsCanvas(rows: calendar.rows, cell: layout.cell,
-                               gap: layout.gap, corner: corner, palette: heat)
+            HeatmapCells(rows: calendar.rows, columns: layout.weeks, cell: layout.cell,
+                         gap: layout.gap, corner: corner, palette: heat)
                 .equatable()
-            .allowsHitTesting(false)
+                .allowsHitTesting(false)
 
             if let selected = selectedSlot {
                 RoundedRectangle(cornerRadius: corner)
@@ -352,14 +353,57 @@ struct HoveredCellFrameKey: PreferenceKey {
     }
 }
 
-struct HeatmapCellsCanvas: View, Equatable {
+struct HeatmapCells: View, Equatable {
+    private static let usesMetal: Bool = {
+        let arguments = ProcessInfo.processInfo.arguments
+        guard !arguments.contains("--native-heatmap-rendering") else { return false }
+        #if !os(macOS)
+        guard arguments.contains("--metal-heatmap-rendering") else { return false }
+        #endif
+        return MTLCreateSystemDefaultDevice() != nil
+    }()
+
     let rows: [[HeatCell?]]
+    let columns: Int
     let cell: CGFloat
     let gap: CGFloat
     let corner: CGFloat
     let palette: [Color]
+    @Environment(\.displayScale) private var displayScale
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.cell == rhs.cell && lhs.gap == rhs.gap && lhs.corner == rhs.corner
+            && lhs.columns == rhs.columns && lhs.palette == rhs.palette && lhs.rows == rhs.rows
+    }
 
     var body: some View {
+        if Self.usesMetal, (1 ... 60).contains(columns), (1 ... 7).contains(rows.count),
+           !palette.isEmpty, rows.allSatisfy({ $0.count <= columns }) {
+            metal
+        } else {
+            canvas
+        }
+    }
+
+    private var metal: some View {
+        Rectangle().fill(ShaderLibrary.activityHeatmap(
+            .float(cell), .float(gap), .float(corner), .float(Float(columns)), .float(displayScale),
+            .floatArray(buckets), .colorArray(palette.flatMap { [$0, $0.opacity(0.28)] })
+        ))
+    }
+
+    private var buckets: [Float] {
+        var result = [Float](repeating: -1, count: rows.count * columns)
+        for (row, cells) in rows.enumerated() {
+            for (column, day) in cells.enumerated() {
+                guard let day else { continue }
+                let level = min(max(day.level, 0), palette.count - 1)
+                result[row * columns + column] = Float(level * 2 + (day.isLocked ? 1 : 0))
+            }
+        }
+        return result
+    }
+    private var canvas: some View {
         Canvas { context, _ in
             guard !palette.isEmpty else { return }
             var paths = Array(repeating: Path(), count: palette.count * 2)

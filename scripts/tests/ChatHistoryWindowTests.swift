@@ -26,6 +26,14 @@ struct ChatHistoryWindowTests {
         require(ChatHistoryWindow.previews(in: chats, limit: 10) { $0 == 25 } == Array(0..<10), "outside selection keeps recent window")
         require(ChatHistoryWindow.previews(in: chats, limit: 0) { _ in false }.isEmpty, "zero warm budget")
         require(ChatHistoryWindow.previews(in: Array(chats.suffix(3)), limit: 10) { _ in false } == [27, 28, 29], "short preview window")
+        var inspected = 0
+        let candidates = AnySequence(0..<65_000).lazy.filter { index in
+            inspected += 1
+            return index >= 4
+        }
+        require(ChatHistoryWindow.previews(in: candidates, limit: 6) { $0 == 5 } == [4, 6, 7, 8, 9],
+                "foreground prewarm takes the first eligible previews")
+        require(inspected == 10, "prewarm must stop after the bounded prefix")
 
         require(ChatHistoryWindow.visible(count: 30, selected: 2, expanded: false) == 0..<5, "shallow selection")
 

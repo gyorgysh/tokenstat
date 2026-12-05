@@ -288,10 +288,18 @@ struct HostStatsStrip: View {
     let peer: String
     var online: Bool = true
     var inline: Bool = false
+    var isActive: Bool = true
+
+    private struct PollRequest: Equatable {
+        let peer: String
+        let online: Bool
+        let isActive: Bool
+    }
 
     @State private var stats: HostStats?
     @State private var failed = false
     @State private var route: String?
+    @State private var sampledPeer: String?
 
     var body: some View {
         Group {
@@ -317,11 +325,15 @@ struct HostStatsStrip: View {
         .frame(maxWidth: inline ? nil : .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(voiceOverLabel)
-        .task(id: "\(peer)-\(online)") {
-            stats = nil
-            route = nil
-            failed = false
-            guard online else { return }
+        .task(id: PollRequest(peer: peer, online: online, isActive: isActive)) {
+            guard !Task.isCancelled else { return }
+            if sampledPeer != peer || !online {
+                sampledPeer = peer
+                stats = nil
+                route = nil
+                failed = false
+            }
+            guard online, isActive else { return }
             while !Task.isCancelled {
                 await refresh()
                 try? await Task.sleep(for: .milliseconds(2500))

@@ -8,7 +8,12 @@ struct HeatCell: Hashable {
     var locked = false
     var isLocked: Bool { locked }
 }
-func formatSpend(_ value: UInt64) -> String { "$\(value)" }
+nonisolated(unsafe) private var labelsFormatted = 0
+
+func formatSpend(_ value: UInt64) -> String {
+    labelsFormatted += 1
+    return "$\(value)"
+}
 
 @main struct HeatmapAccessibilityTests {
     @MainActor static func main() {
@@ -18,9 +23,16 @@ func formatSpend(_ value: UInt64) -> String { "$\(value)" }
         var selected: HeatCell?
         host.onSelect = { selected = $0 }
         host.update(rows: [[day, nil, locked]])
+        precondition(labelsFormatted == 0, "Updating the grid must not format day labels")
         let children = host.accessibilityChildren() ?? []
+        precondition(labelsFormatted == 0, "Enumerating children must not format day labels")
         assert(children.count == 1, "Blank and locked days do not expose actions")
         let button = children[0] as! HeatmapAccessibilityDay
+        let labelKey = "apple.heatmapaccessibility.0_1_at_api_list_price.1a0524d3"
+        let firstLabel = L10n.text(labelKey, "2026-01-01", "$3")
+        precondition(button.accessibilityLabel() == firstLabel)
+        precondition(button.accessibilityLabel() == firstLabel)
+        precondition(labelsFormatted == 1, "Reading a day label must format it only once")
         assert(button.isAccessibilityEnabled())
         assert(button.isAccessibilitySelectorAllowed(#selector(NSAccessibilityProtocol.accessibilityPerformPress)))
         assert(button.accessibilityPerformPress() && selected == day)
@@ -31,6 +43,12 @@ func formatSpend(_ value: UInt64) -> String { "$\(value)" }
         assert(button.accessibilityPerformPress() && selected?.date == "updated action", "Reused elements must use the latest action")
         host.onSelect = nil
         assert(!button.isAccessibilityEnabled() && !button.accessibilityPerformPress())
+        host.update(rows: [[nil], [HeatCell(date: day.date, value: 5)]])
+        let updated = host.accessibilityChildren()?.first as! HeatmapAccessibilityDay
+        precondition(updated !== button && updated.row == 1 && updated.column == 0)
+        precondition(labelsFormatted == 1, "Updating a day must clear the label without formatting it")
+        precondition(updated.accessibilityLabel() == L10n.text(labelKey, "2026-01-01", "$5"))
+        precondition(labelsFormatted == 2)
         weak var released: HeatmapAccessibilityHost?
         var retainedChild: HeatmapAccessibilityDay?
         autoreleasepool {
@@ -40,6 +58,6 @@ func formatSpend(_ value: UInt64) -> String { "$\(value)" }
             released = temporary
         }
         assert(released == nil && retainedChild?.owner == nil, "Virtual children must not retain their view")
-        print("Heatmap accessibility: actions, stable elements, locked days and lifetime passed")
+        print("Heatmap accessibility actions, stable elements, lazy labels, locked days and lifetime passed")
     }
 }

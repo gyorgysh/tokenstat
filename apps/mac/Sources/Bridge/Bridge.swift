@@ -1739,8 +1739,10 @@ extension Bridge {
             .map(\.presented)
     }
 
-    static func remoteWorkspaces(peer: Peer) async throws -> [WorkspaceFolder] {
-        let folders = try await onPeer(peer.key, "workspace.list", ["includeGeneral": true], as: [WorkspaceFolder].self)
+    static func remoteWorkspaces(peer: Peer, includeGit: Bool = true) async throws -> [WorkspaceFolder] {
+        var params = ["includeGeneral": true]
+        if !includeGit { params["includeGit"] = false }
+        let folders = try await onPeer(peer.key, "workspace.list", params, as: [WorkspaceFolder].self)
         return folders.map { folder in
             var folder = folder.presented
             folder.id = "remote:\(peer.key):\(folder.id)"

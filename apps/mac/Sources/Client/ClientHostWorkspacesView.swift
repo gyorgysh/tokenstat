@@ -5,6 +5,7 @@
 // "tokenstat" is a trademark of pueev OU. See TRADEMARK.md.
 
 import SwiftUI
+import os
 
 #if !os(macOS)
 
@@ -40,7 +41,8 @@ struct ClientHostWorkspacesView: View {
                     name: hostName,
                     peerKey: peerKey,
                     online: model.reachedHost,
-                    showsOpenWork: false
+                    showsOpenWork: false,
+                    loadsAuxiliaryDetails: model.reachedHost == true && !model.showsConnectionPlaceholder
                 )
 
                 if let message = model.errorMessage,
@@ -50,7 +52,7 @@ struct ClientHostWorkspacesView: View {
                     }
                 }
 
-                if model.isConnecting {
+                if model.showsConnectionPlaceholder {
                     ClientWireframe.Page()
                 } else if model.isAllowed == false {
                     VStack(spacing: Theme.Space.s) {
@@ -146,7 +148,7 @@ struct ClientHostWorkspacesView: View {
                             )
                             NavigationLink {
                                 ClientFolderPicker(peer: peerKey, hostName: hostName) { _ in
-                                    Task { await model.connect(peerKey: peerKey, name: hostName) }
+                                    Task { await model.connect(peerKey: peerKey, name: hostName, refreshAfterChange: true) }
                                 }
                             } label: {
                                 Label(L10n.text("apple.clienthostworkspacesview.choose_a_folder.5c71b8cd"), systemImage: ActionIcon.reveal.symbol)
@@ -155,7 +157,7 @@ struct ClientHostWorkspacesView: View {
                             .tint(Theme.accent)
                             NavigationLink {
                                 ClientCloneRepository(peer: peerKey, hostName: hostName) { _ in
-                                    Task { await model.connect(peerKey: peerKey, name: hostName) }
+                                    Task { await model.connect(peerKey: peerKey, name: hostName, refreshAfterChange: true) }
                                 }
                             } label: {
                                 Label(L10n.text("apple.clienthostworkspacesview.clone_a_repository.749e5d4d"), systemImage: ActionIcon.download.symbol)
@@ -166,7 +168,7 @@ struct ClientHostWorkspacesView: View {
                     }
                 }
 
-                if model.isAllowed == true && !model.isConnecting, layout.allTasksVisible {
+                if model.isAllowed == true && !model.showsConnectionPlaceholder, layout.allTasksVisible {
                     ClientAllTasksLink(peer: peerKey, hostName: hostName).padding(Theme.Space.m).cardSurface()
                 }
                 if !model.folders.isEmpty || !model.sessions.isEmpty || !model.recentChats.isEmpty {
@@ -211,7 +213,8 @@ struct ClientHostWorkspacesView: View {
             }
         }
         .task { await model.connect(peerKey: peerKey, name: hostName) }
-        .task(id: peerKey) {
+        .task(id: model.reachedHost == false || model.isAllowed == false ? peerKey : nil) {
+            guard model.reachedHost == false || model.isAllowed == false else { return }
             if let headless = try? await Bridge.peerHeadless(peerKey) {
                 guard !Task.isCancelled else { return }
                 isHeadless = headless
@@ -267,7 +270,7 @@ struct ClientHostWorkspacesView: View {
                 Spacer(minLength: Theme.Space.s)
                 NavigationLink {
                     ClientFolderPicker(peer: peerKey, hostName: hostName) { _ in
-                        Task { await model.connect(peerKey: peerKey, name: hostName) }
+                        Task { await model.connect(peerKey: peerKey, name: hostName, refreshAfterChange: true) }
                     }
                 } label: {
                     Text(L10n.text("common.add"))
@@ -276,7 +279,7 @@ struct ClientHostWorkspacesView: View {
                 .tint(Theme.accent)
                 NavigationLink {
                     ClientCloneRepository(peer: peerKey, hostName: hostName) { _ in
-                        Task { await model.connect(peerKey: peerKey, name: hostName) }
+                        Task { await model.connect(peerKey: peerKey, name: hostName, refreshAfterChange: true) }
                     }
                 } label: {
                     Text(L10n.text("apple.clienthostworkspacesview.clone.5779f32f"))
@@ -304,7 +307,7 @@ struct ClientHostWorkspacesView: View {
                     }
                     .buttonStyle(.plain)
                     .modifier(ClientProjectRename(peer: peerKey, folder: folder,
-                        onChanged: { await model.connect(peerKey: peerKey, name: hostName) }))
+                        onChanged: { await model.connect(peerKey: peerKey, name: hostName, refreshAfterChange: true) }))
                 }
             }
         }
@@ -365,54 +368,109 @@ final class ClientHostWorkspacesModel {
     private(set) var isAllowed: Bool?
     private(set) var requestNotice: String?
     private(set) var isRequesting = false
+    var showsConnectionPlaceholder: Bool {
+        isConnecting && folders.isEmpty && sessions.isEmpty && recentChats.isEmpty
+    }
+
     private var accessWatch: Task<Void, Never>?
+    @ObservationIgnored private var needsWorkspaceRefresh = false
     var activeTerminal: ClientTerminalSession?
     private let owner = WorkSessionContext.shared.scope
 
     private var isCurrent: Bool { owner != nil && owner == WorkSessionContext.shared.scope && !Task.isCancelled }
     private func requireCurrent() throws { if !isCurrent { throw CancellationError() } }
 
-    func connect(peerKey: String, name: String) async {
-        guard isCurrent, !isConnecting else { return }
+    func connect(peerKey: String, name: String, refreshAfterChange: Bool = false) async {
+        guard isCurrent else { return }
+        if isConnecting {
+            if refreshAfterChange { needsWorkspaceRefresh = true }
+            return
+        }
+        let generation = WorkSessionContext.shared.generation
         isConnecting = true
         defer { isConnecting = false }
+        repeat {
+            needsWorkspaceRefresh = false
+            await loadDirectory(peerKey: peerKey, name: name, generation: generation)
+        } while needsWorkspaceRefresh && isCurrent && WorkSessionContext.shared.generation == generation
+    }
+
+    private func loadDirectory(peerKey: String, name: String, generation: UInt64) async {
+        func requireCurrentConnection() throws {
+            guard isCurrent, WorkSessionContext.shared.generation == generation else { throw CancellationError() }
+        }
+        let timing = ClientHostConnectionTiming.make()
         accessWatch?.cancel()
         accessWatch = nil
         errorMessage = nil
+        var publishedQuickDirectory = false
         do {
-            await ClientDeviceName.publish()
-            try requireCurrent()
             let peer = try await Bridge.pair(key: peerKey, label: name, address: "")
-            try requireCurrent()
+            try requireCurrentConnection()
+            timing?.mark("paired")
             _ = try await Bridge.setTunnel(true)
-            try requireCurrent()
+            try requireCurrentConnection()
+            timing?.mark("tunnel")
             let allowed = try await Bridge.workspaceAccessAllowed(peer: peer.key)
-            try requireCurrent()
+            try requireCurrentConnection()
+            timing?.mark("access")
             isAllowed = allowed
             reachedHost = true
             guard allowed else {
+                needsWorkspaceRefresh = false
                 folders = []
                 sessions = []
                 recentChats = []
                 if requestNotice == nil {
                     await requestAccess(peerKey: peerKey)
                 }
-                try requireCurrent()
+                try requireCurrentConnection()
                 watchForAccess(peerKey: peerKey, name: name)
                 return
             }
-            async let loadedFolders = Bridge.remoteWorkspaces(peer: peer)
+            // Refresh a provisional directory through the quick path again.
+            // An enrichment failure should leave a fresh, authorized list usable.
+            let includeGit = !folders.isEmpty && !folders.contains { $0.gitStatusPending == true }
+            async let loadedFolders = Bridge.remoteWorkspaces(peer: peer, includeGit: includeGit)
             async let loadedSessions = ClientRemote.ptyList(peer: peer.key)
             async let loadedChats = ClientRemote.recentChats(peer: peer.key)
             let freshFolders = try await loadedFolders
+            try requireCurrentConnection()
+            guard !needsWorkspaceRefresh else { return }
+            folders = freshFolders
+            timing?.mark("directory")
+            let needsGitStatus = freshFolders.contains { $0.gitStatusPending == true }
+            publishedQuickDirectory = needsGitStatus
+            async let fullFolders: [WorkspaceFolder]? = needsGitStatus ? Bridge.remoteWorkspaces(peer: peer) : nil
+            // Projects are usable as soon as their authorized directory is
+            // ready. Keep the connection guard while the other requests finish.
+            async let publishedName: Void = ClientDeviceName.publish()
             let freshSessions = (try? await loadedSessions) ?? []
             let freshChats = (try? await loadedChats) ?? []
-            try requireCurrent()
-            folders = freshFolders
+            try requireCurrentConnection()
             sessions = freshSessions
             recentChats = freshChats
+            timing?.mark("details")
+            if let enrichedFolders = try await fullFolders {
+                try requireCurrentConnection()
+                guard !needsWorkspaceRefresh else { return }
+                folders = enrichedFolders
+                timing?.mark("git-status")
+            }
+            await publishedName
         } catch {
-            guard isCurrent else { return }
+            guard isCurrent, WorkSessionContext.shared.generation == generation else { return }
+            switch error {
+            case is CancellationError:
+                return
+            case BridgeError.core("workspace_not_allowed", _), BridgeError.core("not_approved", _):
+                needsWorkspaceRefresh = false
+            default:
+                if publishedQuickDirectory {
+                    errorMessage = error.localizedDescription
+                    return
+                }
+            }
             errorMessage = error.localizedDescription
             folders = []
             sessions = []
@@ -427,6 +485,8 @@ final class ClientHostWorkspacesModel {
         isRequesting = true
         defer { isRequesting = false }
         do {
+            await ClientDeviceName.publish()
+            try requireCurrent()
             let answer = try await Bridge.askWorkspaceAccess(peer: peerKey)
             try requireCurrent()
             if answer.granted == true {
@@ -461,6 +521,27 @@ final class ClientHostWorkspacesModel {
     func open(_ info: PtySessionInfo, peer: String) {
         guard isCurrent else { return }
         activeTerminal = ClientTerminalSession(peer: peer, info: info)
+    }
+}
+
+@MainActor
+private final class ClientHostConnectionTiming {
+    private static let enabled = ProcessInfo.processInfo.arguments.contains("--client-connection-log")
+    private static let log = Logger(subsystem: "ai.tokenstat.tokenstat", category: "client-connection")
+    private let attempt = UUID().uuidString
+    private let start = ProcessInfo.processInfo.systemUptime
+    private var previous: TimeInterval?
+
+    static func make() -> ClientHostConnectionTiming? {
+        enabled ? ClientHostConnectionTiming() : nil
+    }
+
+    func mark(_ phase: String) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let elapsed = (now - start) * 1000
+        let step = (now - (previous ?? start)) * 1000
+        previous = now
+        Self.log.notice("attempt=\(self.attempt, privacy: .public) phase=\(phase, privacy: .public) total_ms=\(elapsed, privacy: .public) step_ms=\(step, privacy: .public)")
     }
 }
 

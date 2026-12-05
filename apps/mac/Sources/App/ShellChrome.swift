@@ -746,7 +746,7 @@ struct ChromeTabStrip: View, Equatable {
         action.select = select
         return MemoizedSizeLayout(key: sizeKey) {
             if fits {
-                OverflowSignalLayout(overflow: { fits = false }) {
+                OverflowSignalLayout(sizeKey: sizeKey, overflow: { fits = false }) {
                     strip(tabs, counts: true)
                 }
             } else {
@@ -820,29 +820,52 @@ struct ChromeTabStrip: View, Equatable {
 }
 
 struct OverflowSignalLayout: Layout {
+    let sizeKey: Int
     let overflow: @MainActor () -> Void
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        guard let child = subviews.first else { return .zero }
-        let ideal = child.sizeThatFits(.unspecified)
-        return CGSize(width: proposal.width.map { min($0, ideal.width) } ?? ideal.width, height: ideal.height)
-    }
+    struct Cache {
+        private var key: Int?
+        private var ideal = CGSize.zero
+        var signalledOverflow = false
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        guard let child = subviews.first else { return }
-        let ideal = child.sizeThatFits(.unspecified)
-        child.place(at: bounds.origin, anchor: .topLeading, proposal: .unspecified)
-        if bounds.width + 0.5 < ideal.width {
-            let overflow = overflow
-            DispatchQueue.main.async { overflow() }
+        mutating func size(for key: Int, measure: () -> CGSize) -> CGSize {
+            if self.key != key {
+                self.key = key
+                ideal = measure()
+            }
+            return ideal
         }
     }
 
+    func makeCache(subviews: Subviews) -> Cache { Cache() }
+
+    func updateCache(_ cache: inout Cache, subviews: Subviews) {
+        cache = Cache()
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
+        guard let child = subviews.first else { return .zero }
+        let ideal = cache.size(for: sizeKey) { child.sizeThatFits(.unspecified) }
+        return CGSize(width: proposal.width.map { min($0, ideal.width) } ?? ideal.width, height: ideal.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
+        guard let child = subviews.first else { return }
+        let ideal = cache.size(for: sizeKey) { child.sizeThatFits(.unspecified) }
+        child.place(at: bounds.origin, anchor: .topLeading, proposal: .unspecified)
+        let overflows = bounds.width + 0.5 < ideal.width
+        if overflows && !cache.signalledOverflow {
+            let overflow = overflow
+            DispatchQueue.main.async { overflow() }
+        }
+        cache.signalledOverflow = overflows
+    }
+
     func explicitAlignment(of guide: HorizontalAlignment, in bounds: CGRect, proposal: ProposedViewSize,
-                           subviews: Subviews, cache: inout ()) -> CGFloat? { nil }
+                           subviews: Subviews, cache: inout Cache) -> CGFloat? { nil }
 
     func explicitAlignment(of guide: VerticalAlignment, in bounds: CGRect, proposal: ProposedViewSize,
-                           subviews: Subviews, cache: inout ()) -> CGFloat? { nil }
+                           subviews: Subviews, cache: inout Cache) -> CGFloat? { nil }
 }
 
 final class ChromeTabAction {

@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: LicenseRef-tokenstat-source-available
-#if DEBUG
 import CoreText
 import CryptoKit
 import MetalKit
@@ -19,17 +18,25 @@ private typealias ProseFont = UIFont
 private typealias ProseRepresentable = UIViewRepresentable
 #endif
 
-/// Opt-in comparison using the same TextKit layout and selection on both paths.
+/// Uses TextKit layout and selection with shared Metal drawing for eligible transcript rows.
 struct MetalChatProse: ProseRepresentable {
-    nonisolated static let nativeComparison = ProcessInfo.processInfo.arguments.contains("--metal-chat-native")
-    nonisolated static let batched = ProcessInfo.processInfo.arguments.contains("--metal-chat-batched")
-        || ProcessInfo.processInfo.arguments.contains("--metal-chat-rendering")
-    nonisolated static let enabled = nativeComparison || batched || ProcessInfo.processInfo.arguments.contains("--metal-chat")
+    nonisolated private static let arguments = ProcessInfo.processInfo.arguments
+    nonisolated static let nativeComparison = !arguments.contains("--native-chat-rendering")
+        && arguments.contains("--metal-chat-native")
+    nonisolated private static let individualSurface = arguments.contains("--metal-chat")
+        && !arguments.contains("--native-chat-rendering")
+    nonisolated static let batched: Bool = {
+        guard !arguments.contains("--native-chat-rendering"), !nativeComparison else { return false }
+        if arguments.contains("--metal-chat-rendering") || arguments.contains("--metal-chat-batched") { return true }
+        return !individualSurface
+    }()
+    static var standaloneLayout: Bool { nativeComparison || (!batched && individualSurface && ProseMetalPipeline.shared != nil) }
     nonisolated static let trace = ProcessInfo.processInfo.arguments.contains("--metal-chat-log")
     nonisolated private static let cacheDisabled = ProcessInfo.processInfo.arguments.contains("--metal-chat-uncached")
     let text: String
     let selectable: Bool
     @Environment(\.self) private var environment
+    @Environment(\.displayScale) private var displayScale
     @Environment(\.proseMetalViewport) private var viewport
 
     nonisolated static var cachesMeshes: Bool { batched && !cacheDisabled }
@@ -44,13 +51,13 @@ struct MetalChatProse: ProseRepresentable {
     func makeNSView(context: Context) -> MetalChatProseHost { MetalChatProseHost() }
     func updateNSView(_ view: MetalChatProseHost, context: Context) { update(view) }
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: MetalChatProseHost, context: Context) -> CGSize? {
-        nsView.measure(proposal.width)
+        nsView.measure(proposal.width, scale: displayScale)
     }
     #else
     func makeUIView(context: Context) -> MetalChatProseHost { MetalChatProseHost() }
     func updateUIView(_ view: MetalChatProseHost, context: Context) { update(view) }
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: MetalChatProseHost, context: Context) -> CGSize? {
-        uiView.measure(proposal.width)
+        uiView.measure(proposal.width, scale: displayScale)
     }
     #endif
 }
@@ -91,6 +98,7 @@ final class MetalChatProseHost: ProsePlatformView, MTKViewDelegate {
     private var atlas: ProseGlyphAtlas?
     private var instances: MTLBuffer?
     private var count = 0
+    private var textDigest: SHA256.Digest?
     private var preparedSize: CGSize = .zero
     private var preparedScale: CGFloat = 0
     fileprivate private(set) var frameRevision = 0
@@ -163,7 +171,9 @@ final class MetalChatProseHost: ProsePlatformView, MTKViewDelegate {
 
     func update(text: String, selectable: Bool, ink: SIMD4<Float>) {
         if textView.isSelectable != selectable { textView.isSelectable = selectable }
-        guard text != storage.string || ink != self.ink else { return }
+        let textChanged = text != storage.string
+        guard textChanged || ink != self.ink else { return }
+        if textChanged { textDigest = nil }
         self.ink = ink
         #if os(macOS)
         let color = NSColor(srgbRed: CGFloat(ink.x), green: CGFloat(ink.y), blue: CGFloat(ink.z), alpha: CGFloat(ink.w))
@@ -177,17 +187,30 @@ final class MetalChatProseHost: ProsePlatformView, MTKViewDelegate {
         updateSurface()
     }
 
-    func measure(_ width: CGFloat?) -> CGSize? {
+    func measure(_ width: CGFloat?, scale: CGFloat) -> CGSize? {
         guard let width, width.isFinite, width > 0 else { return nil }
-        let height = layoutText(at: width)
+        // Native selection and fallback drawing use this width even when size is cached.
+        setLayoutWidth(width)
+        let height = meshKey(width: width, scale: scale)
+            .flatMap { ProseMetalPipeline.shared?.meshes.object(forKey: $0)?.height } ?? layoutHeight()
         return CGSize(width: width, height: height)
     }
 
-    @discardableResult
-    private func layoutText(at width: CGFloat) -> CGFloat {
+    private func setLayoutWidth(_ width: CGFloat) {
         if container.size.width != width { container.size = CGSize(width: width, height: 100_000) }
+    }
+
+    private func layoutHeight() -> CGFloat {
         textLayout.ensureLayout(for: container)
         return ceil(textLayout.usedRect(for: container).maxY)
+    }
+
+    private func meshKey(width: CGFloat, scale: CGFloat) -> ProseKeyBox? {
+        guard MetalChatProse.cachesMeshes, let scope = viewport?.scope else { return nil }
+        let digest = textDigest ?? SHA256.hash(data: Data(storage.string.utf8))
+        textDigest = digest
+        return ProseKeyBox(ProseMeshKey(scope: scope, text: digest, font: font.fontName,
+                                       points: font.pointSize, width: width, scale: scale))
     }
 
     #if os(macOS)
@@ -223,17 +246,14 @@ final class MetalChatProseHost: ProsePlatformView, MTKViewDelegate {
         frameRevision &+= 1
         textLayout.drawsNativeGlyphs = true
         surface?.frame = bounds
-        layoutText(at: bounds.width)
+        setLayoutWidth(bounds.width)
         let atlas = pipeline.atlas(font: font.fontName, points: font.pointSize, scale: scale)
         self.atlas = atlas
-        let key = (MetalChatProse.cachesMeshes ? viewport?.scope : nil).map { scope in
-            ProseMeshKey(scope: scope, text: SHA256.hash(data: Data(storage.string.utf8)),
-                         font: font.fontName, points: font.pointSize, width: bounds.width, scale: scale)
-        }
-        let cached = key.flatMap { pipeline.meshes.object(forKey: ProseKeyBox($0)) }
+        let key = meshKey(width: bounds.width, scale: scale)
+        let cached = key.flatMap { pipeline.meshes.object(forKey: $0) }
         let mesh = cached ?? makeMesh(atlas: atlas, device: pipeline.device, scale: scale)
         if let key, let mesh, cached == nil {
-            pipeline.meshes.setObject(mesh, forKey: ProseKeyBox(key), cost: mesh.buffer.length)
+            pipeline.meshes.setObject(mesh, forKey: key, cost: mesh.buffer.length)
         }
         count = mesh?.count ?? 0
         instances = mesh?.buffer
@@ -247,6 +267,7 @@ final class MetalChatProseHost: ProsePlatformView, MTKViewDelegate {
 
     private func makeMesh(atlas: ProseGlyphAtlas?, device: MTLDevice, scale: CGFloat) -> ProseMesh? {
         guard let atlas else { return nil }
+        let height = layoutHeight()
         let glyphRange = textLayout.glyphRange(for: container)
         var quads: [ProseGlyphInstance] = []
         quads.reserveCapacity(glyphRange.length)
@@ -265,7 +286,7 @@ final class MetalChatProseHost: ProsePlatformView, MTKViewDelegate {
         return quads.withUnsafeBytes { bytes in
             guard let base = bytes.baseAddress, !bytes.isEmpty,
                   let buffer = device.makeBuffer(bytes: base, length: bytes.count, options: .storageModeShared) else { return nil }
-            return ProseMesh(buffer: buffer, count: quads.count)
+            return ProseMesh(buffer: buffer, count: quads.count, height: height)
         }
     }
 
@@ -356,30 +377,40 @@ private func configure(_ encoder: MTLRenderCommandEncoder, pipeline: ProseMetalP
 
 extension EnvironmentValues {
     @Entry fileprivate var proseMetalViewport: ProseMetalViewport? = nil
+    @Entry var metalChatTextLayout = false
 }
 
 struct MetalChatViewportModifier: ViewModifier {
     let scope: AnyHashable?
-    @State private var viewport = ProseMetalViewport()
 
     func body(content: Content) -> some View {
-        if MetalChatProse.batched && !MetalChatProse.nativeComparison,
-           #available(macOS 15, iOS 18, *) {
-            content
-                .environment(\.proseMetalViewport, viewport)
-                .onScrollGeometryChange(for: ScrollGeometry.self, of: { $0 }) { _, _ in
-                    viewport.requestFrame()
-                }
-                .overlay {
-                    ProseViewportSurface(viewport: viewport)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                }
-                .onChange(of: scope, initial: true) { _, newScope in viewport.setScope(newScope) }
-                .onDisappear { viewport.restoreNative() }
+        if MetalChatProse.batched, #available(macOS 15, iOS 18, *), ProseMetalPipeline.shared != nil {
+            content.modifier(MountedMetalChatViewport(scope: scope))
         } else {
             content
         }
+    }
+}
+
+@available(macOS 15, iOS 18, *)
+private struct MountedMetalChatViewport: ViewModifier {
+    let scope: AnyHashable?
+    @State private var viewport = ProseMetalViewport()
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.metalChatTextLayout, true)
+            .environment(\.proseMetalViewport, viewport)
+            .onScrollGeometryChange(for: ScrollGeometry.self, of: { $0 }) { _, _ in
+                viewport.requestFrame()
+            }
+            .overlay {
+                ProseViewportSurface(viewport: viewport)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+            .onChange(of: scope, initial: true) { _, newScope in viewport.setScope(newScope) }
+            .onDisappear { viewport.restoreNative() }
     }
 }
 
@@ -546,7 +577,13 @@ private final class ProseKeyBox: NSObject {
 private final class ProseMesh {
     let buffer: MTLBuffer
     let count: Int
-    init(buffer: MTLBuffer, count: Int) { self.buffer = buffer; self.count = count }
+    let height: CGFloat
+
+    init(buffer: MTLBuffer, count: Int, height: CGFloat) {
+        self.buffer = buffer
+        self.count = count
+        self.height = height
+    }
 }
 
 private struct ProseGlyphInstance {
@@ -625,7 +662,7 @@ private final class ProseMetalPipeline {
 
     init?() {
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue(),
-              let library = try? device.makeLibrary(source: Self.shader, options: nil) else { return nil }
+              let library = try? device.makeDefaultLibrary(bundle: .main) else { return nil }
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = library.makeFunction(name: "proseVertex")
         descriptor.fragmentFunction = library.makeFunction(name: "proseInk")
@@ -648,25 +685,4 @@ private final class ProseMetalPipeline {
         atlases[key] = atlas
         return atlas
     }
-
-    private static let shader = """
-    #include <metal_stdlib>
-    using namespace metal;
-    struct Glyph { float4 rect; float4 uv; };
-    struct Varying { float4 position [[position]]; float2 uv; };
-    vertex Varying proseVertex(uint corner [[vertex_id]], uint glyph [[instance_id]],
-                               const device Glyph *glyphs [[buffer(0)]], constant float2 &viewport [[buffer(1)]],
-                               constant float2 &offset [[buffer(2)]]) {
-        float2 cornerUV = float2(corner & 1, corner >> 1);
-        Glyph g = glyphs[glyph];
-        float2 position = (offset + g.rect.xy + cornerUV * g.rect.zw) / viewport * 2.0 - 1.0;
-        return {float4(position.x, -position.y, 0.0, 1.0), g.uv.xy + cornerUV * g.uv.zw};
-    }
-    fragment half4 proseInk(Varying in [[stage_in]], texture2d<half> mask [[texture(0)]], constant float4 &ink [[buffer(0)]]) {
-        constexpr sampler atlasSampler(coord::normalized, address::clamp_to_edge, filter::linear);
-        half alpha = mask.sample(atlasSampler, in.uv).r * half(ink.a);
-        return half4(half3(ink.rgb) * alpha, alpha);
-    }
-    """
 }
-#endif

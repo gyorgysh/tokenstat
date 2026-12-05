@@ -45,6 +45,13 @@ import Foundation
         let relaunched = ChatReadingStore(defaults: defaults)
         assert(relaunched.mark(for: chat(id: "chat-a"))?.offset == 0.25)
 
+        // Another window or an external reset takes effect on the next lookup.
+        relaunched.remember(mark("s4097"), for: chat(id: "chat-a"))
+        assert(store.mark(for: chat(id: "chat-a"))?.eventID == "s4097")
+        defaults.removeObject(forKey: "chat.reading.v1")
+        assert(store.mark(for: chat(id: "chat-a")) == nil)
+        assert(relaunched.mark(for: chat(id: "chat-a")) == nil)
+
         // Only a row the host named. A row named by its position in a page is
         // a different row on the next page, so it is never kept.
         assert(ChatReadingMark.isStable(eventID: "s0"))

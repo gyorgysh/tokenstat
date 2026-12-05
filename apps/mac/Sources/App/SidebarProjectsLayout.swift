@@ -38,6 +38,11 @@ struct SidebarChatDayGroup: Identifiable, Sendable {
     var id: String { day.id }
 }
 
+struct SidebarChatPage {
+    let entries: [SidebarChatEntry]
+    let totalCount: Int
+}
+
 /// Pure layout helpers for the Repositories sidebar. Kept free of SwiftUI so
 /// the filter, sort and view-mode rules can be checked without a window.
 enum SidebarProjectsLayout {
@@ -89,39 +94,99 @@ enum SidebarProjectsLayout {
         }
     }
 
-    static func chatEntries(
+    static func chatPage(
         folders: [WorkspaceFolder],
         chats: (WorkspaceFolder) -> [ChatConversation],
         query: String,
-        sort: SidebarProjectsSort
-    ) -> [SidebarChatEntry] {
+        limit: Int,
+        eligible: (ChatConversation, WorkspaceFolder) -> Bool
+    ) -> SidebarChatPage {
         let needle = normalized(query)
-        var entries: [SidebarChatEntry] = []
+        var page = RecentPage(limit: max(0, limit))
         for folder in folders {
-            let list = chats(folder)
             let folderHit = !needle.isEmpty && folderMatches(needle, folder)
-            for conversation in list {
-                if needle.isEmpty || folderHit || conversationMatches(needle, conversation) {
-                    entries.append(SidebarChatEntry(folder: folder, conversation: conversation))
-                }
+            for conversation in chats(folder) {
+                guard needle.isEmpty || folderHit || conversationMatches(needle, conversation),
+                      eligible(conversation, folder) else { continue }
+                page.offer(conversation, in: folder)
             }
         }
-        switch sort {
-        case .manual, .recent:
-            return entries.sorted(by: isMoreRecent)
-        case .name:
-            return entries.sorted {
-                let title = $0.conversation.title.localizedStandardCompare($1.conversation.title)
-                if title != .orderedSame { return title == .orderedAscending }
-                return $0.folder.name.localizedStandardCompare($1.folder.name) == .orderedAscending
+        return page.sortedPage()
+    }
+
+    /// The heap holds the visible page, with its least recent row at the root.
+    /// Store the original sequence position so equal rows keep stable order.
+    private struct RecentPage {
+        private struct RankedRow {
+            let entry: SidebarChatEntry
+            let position: Int
+        }
+
+        let limit: Int
+        private var count = 0
+        private var rows: [RankedRow] = []
+
+        init(limit: Int) { self.limit = limit }
+
+        mutating func offer(_ conversation: ChatConversation, in folder: WorkspaceFolder) {
+            let position = count
+            count += 1
+            guard limit > 0 else { return }
+            if rows.count == limit {
+                // An equal candidate arrived later than every row already held.
+                guard SidebarProjectsLayout.recencyOrder(conversation, rows[0].entry.conversation) == .orderedAscending else {
+                    return
+                }
+                rows[0] = RankedRow(entry: SidebarChatEntry(folder: folder, conversation: conversation), position: position)
+                siftDown()
+            } else {
+                rows.append(RankedRow(entry: SidebarChatEntry(folder: folder, conversation: conversation), position: position))
+                siftUp()
+            }
+        }
+
+        func sortedPage() -> SidebarChatPage {
+            SidebarChatPage(entries: rows.sorted(by: Self.precedes).map(\.entry), totalCount: count)
+        }
+
+        private static func precedes(_ lhs: RankedRow, _ rhs: RankedRow) -> Bool {
+            let order = SidebarProjectsLayout.recencyOrder(lhs.entry.conversation, rhs.entry.conversation)
+            return order == .orderedSame ? lhs.position < rhs.position : order == .orderedAscending
+        }
+
+        private mutating func siftUp() {
+            var child = rows.count - 1
+            while child > 0 {
+                let parent = (child - 1) / 2
+                guard Self.precedes(rows[parent], rows[child]) else { break }
+                rows.swapAt(parent, child)
+                child = parent
+            }
+        }
+
+        private mutating func siftDown() {
+            var parent = 0
+            while parent * 2 + 1 < rows.count {
+                let left = parent * 2 + 1
+                let right = left + 1
+                let child = right < rows.count && Self.precedes(rows[left], rows[right]) ? right : left
+                guard Self.precedes(rows[parent], rows[child]) else { break }
+                rows.swapAt(parent, child)
+                parent = child
             }
         }
     }
 
     private static func isMoreRecent(_ lhs: SidebarChatEntry, _ rhs: SidebarChatEntry) -> Bool {
-        if lhs.conversation.running != rhs.conversation.running { return lhs.conversation.running }
-        if lhs.activityMs != rhs.activityMs { return lhs.activityMs > rhs.activityMs }
-        return lhs.conversation.title.localizedStandardCompare(rhs.conversation.title) == .orderedAscending
+        recencyOrder(lhs.conversation, rhs.conversation) == .orderedAscending
+    }
+
+    private static func recencyOrder(_ lhs: ChatConversation, _ rhs: ChatConversation) -> ComparisonResult {
+        if lhs.running != rhs.running { return lhs.running ? .orderedAscending : .orderedDescending }
+        let leftActivity = lhs.lastMessageAtMs ?? lhs.updatedAtMs
+        let rightActivity = rhs.lastMessageAtMs ?? rhs.updatedAtMs
+        if leftActivity != rightActivity { return leftActivity > rightActivity ? .orderedAscending : .orderedDescending }
+        return lhs.title.localizedStandardCompare(rhs.title)
     }
 
     static func previewTargets(

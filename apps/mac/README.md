@@ -26,11 +26,33 @@ Use an optimized build on Apple silicon. Measure from input to the first usable 
 
 Repeat each interaction at least 30 times. Include same-project and cross-project switches, long chats with mixed row heights, and streaming while reading earlier messages. Capture first usable content with Instruments and use `TranscriptProbe` for main run-loop work and chat page readiness. Readiness ends before drawing, so report it separately from visible latency. Track turns over 33 ms and investigate any over 100 ms.
 
+For a repeatable Mac comparison, build and run `scripts/tests/benchmark-mac-chat-switch.swift` using the commands at the top of the file. It switches between two chosen chats in one test window and reports the Accessibility press duration and the time until the captured transcript resembles the destination. A partial transcript can become readable earlier.
+
+### Apple app performance targets
+
+Target a 2× improvement in p95 latency from the measured baseline for the slow interactions in each area. Record the device, OS, build, test data, and cold or warm state. Track frame time, preparation time, main-thread work, and request counts separately so a faster component can be checked against the time people experience. Use the signed-in iPhone 17 simulator for shared iOS and iPadOS engine benchmarks, including the real paired machine and its chat history.
+
+| Area | Measure on |
+| --- | --- |
+| Sidebar, menus, buttons, and window controls | Mac with large chat histories and wide and narrow windows |
+| Browser and project navigation | Mac, switching projects with an open page and returning to it |
+| Machine connection and project selection | iPhone and iPad, from selecting a host to a usable project list, for cold, warm, and offline hosts |
+| Chat, scrollback, and gallery | Mac, iPhone, and iPad with long transcripts, a live reply, and several images |
+| Home activity and Insights | Mac, iPhone, and iPad with large date ranges, refreshed data, and changes in window size |
+
+Launch with `--client-connection-log` to record pairing, tunnel, access, project directory, and optional details timings when opening a paired machine. The log uses an anonymous identifier for each attempt.
+
+For an activity-grid comparison, launch with `--native-heatmap-rendering` to use Canvas on Mac or with `--metal-heatmap-rendering` to enable the Metal activity grid on iPhone and iPad.
+
 ### Chat rendering checks
 
-In a debug build, launch with `--metal-chat-rendering --metal-chat-log` to compare the batched prose, image viewer, sending animation, and Canvas chart paths. Launch with `--native-chat-rendering` for the native comparison. Compare a cold open, a warm reopen after visiting another chat, a scrollback sweep, and an active reply while reading earlier messages.
+On supported Macs, iPhones, and iPads, the chat backdrop, eligible settled prose, supported gallery images, and the sending animation use Metal by default. SwiftUI supplies the sidebar and chat controls. WebKit supplies the embedded browser and charts. The terminal uses SwiftTerm's Metal renderer.
 
-On both macOS and iPhone, check links and selection, plan updates, image open and gallery paging with zoom, chart point inspection and exports, and light and dark backgrounds. Keep the separate timings for glyph preparation, CPU frame work, and visible presentation.
+Launch with `--native-chat-rendering` for a comparison of chat renderers. Use `--metal-chat-rendering` to force Canvas for small chart plots. Add `--metal-chat-log` to collect render timings. Compare a cold open, a warm reopen after visiting another chat, a scrollback sweep, and an active reply while reading earlier messages.
+
+For preload checks, hover a chat before opening it, then switch to another section in a project and return to Chats. In a local project, open Files after briefly staying in another section and check that the root list is ready. Repeat after switching projects to check that warmed results stay scoped to their source.
+
+On macOS, iPhone, and iPad, check links and selection, plan updates, image open and gallery paging with zoom, chart point inspection and exports, and light and dark backgrounds. Keep the separate timings for glyph preparation, CPU frame work, and visible presentation.
 
 ## Mac appearance and custom themes
 

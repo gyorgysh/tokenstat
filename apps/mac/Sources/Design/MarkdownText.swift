@@ -160,9 +160,7 @@ private enum MarkdownCache {
     static let rendered = ParsedTextCache<[AttributedString]>(limit: 600)
     static let diffs = ParsedTextCache<FileDiff>(limit: 300)
     static let segments = ParsedTextCache<[MessageSegment]>(limit: 800)
-    #if DEBUG
     static let metalProse = ParsedTextCache<String?>(limit: 512)
-    #endif
 
     static var appearanceKey: String { AppAppearance.shared.markdownCacheKey }
 
@@ -652,10 +650,9 @@ struct MessageMarkdown: View {
     private let live: Bool
     private let liveID: String?
     @Environment(\.dynamicTypeSize) private var typeSize
-    #if DEBUG
     @Environment(\.legibilityWeight) private var legibilityWeight
     @Environment(\.layoutDirection) private var layoutDirection
-    #endif
+    @Environment(\.metalChatTextLayout) private var metalChatTextLayout
 
     init(
         _ markdown: String,
@@ -679,8 +676,7 @@ struct MessageMarkdown: View {
 
     var body: some View {
         let maximum = typeSize.isAccessibilitySize ? 256 : typeSize > .large ? 1024 : 2048
-        #if DEBUG
-        if MetalChatProse.enabled, style == .chat, !live, typeSize == .large,
+        if metalChatTextLayout || MetalChatProse.standaloneLayout, style == .chat, !live, typeSize == .large,
            legibilityWeight != .bold, layoutDirection == .leftToRight,
            let prose = metalProse(maximum: maximum) {
             MetalChatProse(text: prose, selectable: selectable)
@@ -688,9 +684,6 @@ struct MessageMarkdown: View {
         } else {
             messageContent(maximum: maximum)
         }
-        #else
-        messageContent(maximum: maximum)
-        #endif
     }
 
     private func messageContent(maximum: Int) -> some View {
@@ -700,7 +693,6 @@ struct MessageMarkdown: View {
             .id(maximum)
     }
 
-    #if DEBUG
     private func metalProse(maximum: Int) -> String? {
         guard !markdown.isEmpty, markdown.utf8.count <= maximum else { return nil }
         return MarkdownCache.metalProse.value(for: markdown) {
@@ -720,7 +712,6 @@ struct MessageMarkdown: View {
             return paragraphs.isEmpty ? nil : paragraphs.joined(separator: "\n\n")
         }
     }
-    #endif
 }
 
 #if os(macOS)

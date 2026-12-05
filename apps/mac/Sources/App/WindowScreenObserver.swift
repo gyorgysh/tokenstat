@@ -286,11 +286,14 @@ struct WindowScreenObserver: NSViewRepresentable {
                 scheduleLivePublish()
                 return
             }
-            pendingPublish?.cancel()
+            // Each callback reads the current window after AppKit settles.
+            // Reuse it for every notification in that display cycle.
+            guard pendingPublish == nil else { return }
             pendingPublish = Task { @MainActor [weak self] in
                 await Self.afterDisplayCycle()
-                guard !Task.isCancelled, let self, !self.isFullScreenTransitioning else { return }
-                guard let window = self.window else { return }
+                guard !Task.isCancelled, let self else { return }
+                self.pendingPublish = nil
+                guard !self.isFullScreenTransitioning, let window = self.window else { return }
                 self.publish(from: window)
             }
         }
@@ -357,15 +360,15 @@ struct WindowScreenObserver: NSViewRepresentable {
         private func hideEmptyAppToolbar(on window: NSWindow) {
             guard !isFullScreenTransitioning, let toolbar = window.toolbar else { return }
             let hasAppItem = toolbar.items.contains { !Self.isSystemSidebarToggle($0) }
-            toolbar.isVisible = hasAppItem
+            if toolbar.isVisible != hasAppItem { toolbar.isVisible = hasAppItem }
             revealTrafficLights(on: window)
         }
 
         private func revealTrafficLights(on window: NSWindow) {
             for buttonType: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
                 if let button = window.standardWindowButton(buttonType) {
-                    button.isHidden = false
-                    button.alphaValue = 1
+                    if button.isHidden { button.isHidden = false }
+                    if button.alphaValue != 1 { button.alphaValue = 1 }
                 }
             }
         }

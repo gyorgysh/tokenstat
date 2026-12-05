@@ -49,6 +49,13 @@ struct ChatUsageTotals: Codable, Sendable, Equatable {}
         assert(hugeInterval.contains(String(UInt64.max / 3600)))
 
         let decoder = JSONDecoder()
+        let legacyProject = try decoder.decode(WorkspaceFolder.self,
+            from: Data(#"{"id":"project","name":"Project","path":"/repo","addedAtMs":0,"exists":true}"#.utf8))
+        precondition(legacyProject.gitStatusPending == nil && legacyProject.subtitle != nil)
+        let quickProject = try decoder.decode(WorkspaceFolder.self,
+            from: Data(#"{"id":"project","name":"Project","path":"/repo","addedAtMs":0,"exists":true,"gitStatusPending":true}"#.utf8))
+        precondition(quickProject.gitStatusPending == true && quickProject.subtitle == nil,
+                     "Pending Git status should not appear as a non-Git project")
         let host = try decoder.decode(SSHHost.self, from: Data(#"{"id":"server","label":"Server","hostname":"example.invalid","port":22,"username":"me","credentialID":"key","jumpHostID":"jump","folderID":"folder","hostKeys":["pin"],"provider":{"kind":"aws","resourceID":"instance"}}"#.utf8))
         assert(host.credentialID == "key" && host.jumpHostID == "jump" && host.folderID == "folder")
         assert(host.provider?.resourceID == "instance")

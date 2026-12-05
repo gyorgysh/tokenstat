@@ -9,14 +9,22 @@ struct ProjectBrowserView: View {
     var waitsForService = false
     var allowsExternalNavigation = false
     var isSurfaceVisible = true
+    var isParked = false
     var onURLChange: (String) -> Void = { _ in }
 
     var body: some View {
         let owner = WorkViewedChange.owner(folderID: workspaceID)
         let route = WorkDestinationResolver.route(folderID: workspaceID)
+        let generation = WorkSessionContext.shared.generation
         ProjectBrowserContent(owner: owner, peer: route.peer, initialURL: initialURL, waitsForService: waitsForService,
-            allowsExternalNavigation: allowsExternalNavigation, isSurfaceVisible: isSurfaceVisible, onURLChange: onURLChange)
-            .id(BrowserHistory.key(for: owner) ?? workspaceID)
+            allowsExternalNavigation: allowsExternalNavigation, isSurfaceVisible: isSurfaceVisible, isParked: isParked,
+            sessionGeneration: generation, onURLChange: onURLChange)
+            .id(SessionIdentity(owner: BrowserHistory.key(for: owner) ?? workspaceID, generation: generation))
+    }
+
+    private struct SessionIdentity: Hashable {
+        let owner: String
+        let generation: UInt64
     }
 }
 
@@ -26,30 +34,33 @@ private struct ProjectBrowserContent: View {
     let waitsForService: Bool
     let allowsExternalNavigation: Bool
     let isSurfaceVisible: Bool
+    let isParked: Bool
     let onURLChange: (String) -> Void
     let owner: WorkReference?
     let peer: String?
+    let sessionGeneration: UInt64
     @State private var session: ProjectBrowserSession
 
     init(owner: WorkReference?, peer: String?, initialURL: String, waitsForService: Bool,
-         allowsExternalNavigation: Bool, isSurfaceVisible: Bool, onURLChange: @escaping (String) -> Void) {
+         allowsExternalNavigation: Bool, isSurfaceVisible: Bool, isParked: Bool, sessionGeneration: UInt64,
+         onURLChange: @escaping (String) -> Void) {
         self.initialURL = initialURL
         self.waitsForService = waitsForService
         self.allowsExternalNavigation = allowsExternalNavigation
         self.isSurfaceVisible = isSurfaceVisible
+        self.isParked = isParked
         self.onURLChange = onURLChange
         self.owner = owner
         self.peer = peer
-        _session = State(initialValue: ProjectBrowserSession(owner: owner, peer: peer, isCurrent: {
-            WorkSessionContext.shared.scope == owner?.scope
-                && (peer != nil || WorkSessionContext.shared.localHostIdentity == owner?.hostIdentity)
-        }))
+        self.sessionGeneration = sessionGeneration
+        _session = State(initialValue: Self.makeSession(owner: owner, peer: peer, generation: sessionGeneration))
     }
 
     var body: some View {
         VStack(spacing: 0) {
             if let error = session.error { Banner(text: error, severity: .danger) }
             BrowserView(url: session.transportURL, allowsExternalNavigation: allowsExternalNavigation, isSurfaceVisible: isSurfaceVisible,
+                isParked: isParked,
                 navigationGeneration: session.navigationGeneration, loadRevision: session.loadRevision,
                 displayURL: session.targetURL, recentPorts: session.recentPorts,
                 onNavigate: { address in Task { await session.open(address) } },
@@ -74,10 +85,7 @@ private struct ProjectBrowserContent: View {
         }
         .task(id: initialURL) {
             if session.isClosed {
-                session = ProjectBrowserSession(owner: owner, peer: peer, isCurrent: {
-                    WorkSessionContext.shared.scope == owner?.scope
-                        && (peer != nil || WorkSessionContext.shared.localHostIdentity == owner?.hostIdentity)
-                })
+                session = Self.makeSession(owner: owner, peer: peer, generation: sessionGeneration)
             }
             if !initialURL.isEmpty, initialURL != session.targetURL || session.transportURL.isEmpty {
                 await session.open(initialURL, waitsForService: waitsForService)
@@ -87,6 +95,14 @@ private struct ProjectBrowserContent: View {
             if !session.transportURL.isEmpty { onURLChange(target) }
         }
         .onDisappear { session.close() }
+    }
+
+    private static func makeSession(owner: WorkReference?, peer: String?, generation: UInt64) -> ProjectBrowserSession {
+        ProjectBrowserSession(owner: owner, peer: peer, isCurrent: {
+            WorkSessionContext.shared.generation == generation
+                && WorkSessionContext.shared.scope == owner?.scope
+                && (peer != nil || WorkSessionContext.shared.localHostIdentity == owner?.hostIdentity)
+        })
     }
 }
 #endif

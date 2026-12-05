@@ -13,6 +13,7 @@ struct BrowserView: View {
     var onURLChange: (String, BrowserNavigationEpoch.Completion) -> Bool
     var allowsExternalNavigation: Bool
     var isSurfaceVisible: Bool
+    var isParked: Bool
     var navigationGeneration: Int
     var loadRevision: Int
     var displayURL: String?
@@ -38,7 +39,8 @@ struct BrowserView: View {
     @State private var loadError = ""
     @State private var remoteURL: RemoteNavigation?
 
-    init(url: String, allowsExternalNavigation: Bool = false, isSurfaceVisible: Bool = true, navigationGeneration: Int = 0, loadRevision: Int = 0, displayURL: String? = nil,
+    init(url: String, allowsExternalNavigation: Bool = false, isSurfaceVisible: Bool = true,
+         isParked: Bool = false, navigationGeneration: Int = 0, loadRevision: Int = 0, displayURL: String? = nil,
          recentPorts: [Int] = [], onNavigate: ((String) -> Void)? = nil,
          displayAddress: ((String) -> String)? = nil, onLocalNavigation: ((URLRequest, Bool, BrowserPageHistoryTraversal?) -> Bool)? = nil,
          canGoBack: Bool? = nil, canGoForward: Bool? = nil,
@@ -50,6 +52,7 @@ struct BrowserView: View {
         initialURL = url
         self.allowsExternalNavigation = allowsExternalNavigation
         self.isSurfaceVisible = isSurfaceVisible
+        self.isParked = isParked
         self.onURLChange = onURLChange
         self.navigationGeneration = navigationGeneration
         self.loadRevision = loadRevision
@@ -84,6 +87,7 @@ struct BrowserView: View {
                 WebBrowser(
                     allowsExternalNavigation: allowsExternalNavigation,
                     isSurfaceVisible: isSurfaceVisible,
+                    isParked: isParked,
                     url: normalizedURL(loadedURL),
                     navigationGeneration: navigationGeneration,
                     historyItemToRestore: historyItemToRestore,
@@ -294,6 +298,7 @@ private enum BrowserCommand {
 private struct WebBrowser: NSViewRepresentable {
     var allowsExternalNavigation: Bool
     var isSurfaceVisible: Bool
+    var isParked: Bool
     var url: URL?
     var navigationGeneration: Int
     var historyItemToRestore: UUID?
@@ -336,6 +341,7 @@ private struct WebBrowser: NSViewRepresentable {
             context.coordinator.epochs.register(view.load(URLRequest(url: url)), generation: navigationGeneration)
         }
         context.coordinator.webView = view
+        context.coordinator.setParked(isParked, in: view)
         context.coordinator.onLocalNavigation = onLocalNavigation
         context.coordinator.lastCommandID = commandID
         return view
@@ -344,7 +350,14 @@ private struct WebBrowser: NSViewRepresentable {
     func updateNSView(_ view: WKWebView, context: Context) {
         // A retained native web view must stop painting and accepting input
         // when another tool is selected. SwiftUI opacity alone is insufficient.
-        view.isHidden = !isSurfaceVisible
+        if view.isHidden == isSurfaceVisible {
+            if !isSurfaceVisible, let window = view.window, let focused = window.firstResponder as? NSView,
+               focused === view || focused.isDescendant(of: view) {
+                window.makeFirstResponder(nil)
+            }
+            view.isHidden = !isSurfaceVisible
+        }
+        context.coordinator.setParked(isParked, in: view)
         context.coordinator.webView = view
         context.coordinator.onLocalNavigation = onLocalNavigation
         context.coordinator.onURLChange = onURLChange
@@ -352,7 +365,6 @@ private struct WebBrowser: NSViewRepresentable {
         context.coordinator.pageHistory.onTraverse = onPageHistoryTraverse
         context.coordinator.epochs.current = navigationGeneration
         context.coordinator.pageHistory.attach(view, generation: navigationGeneration)
-        view.customUserAgent = Self.safariUserAgent
         guard context.coordinator.lastCommandID != commandID else { return }
         context.coordinator.lastCommandID = commandID
         switch command {
@@ -401,11 +413,18 @@ private struct WebBrowser: NSViewRepresentable {
         var onLocalNavigation: ((URLRequest, Bool, BrowserPageHistoryTraversal?) -> Bool)?
         var onPageHistoryChange: (BrowserPageHistoryMutation, [BrowserPageHistoryItem], UUID, Int) -> Bool
         var onPageHistoryTraverse: ((Int, Int) -> Bool)?
+        private var isParked = false
         lazy var pageHistory = BrowserNativeHistory(onChange: { [weak self] mutation, items, id, generation in
             self?.onPageHistoryChange(mutation, items, id, generation) ?? false
         }, onTraverse: onPageHistoryTraverse, onAbandon: { [weak self] navigation in
             self?.epochs.abandonIfNotStarted(navigation)
         })
+
+        func setParked(_ parked: Bool, in view: WKWebView) {
+            guard parked != isParked else { return }
+            isParked = parked
+            view.setAllMediaPlaybackSuspended(parked, completionHandler: nil)
+        }
 
         init(
             allowsExternalNavigation: Bool,
@@ -484,6 +503,7 @@ private struct WebBrowser: NSViewRepresentable {
 
         func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                      for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+            guard !isParked else { return nil }
             if navigationAction.targetFrame == nil, let url = navigationAction.request.url,
                ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
                 if onLocalNavigation?(navigationAction.request, true, nil) == true { return nil }

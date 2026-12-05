@@ -456,24 +456,29 @@ extension ClientChatEventRow: Equatable {
     static func == (lhs: Self, rhs: Self) -> Bool {
         guard lhs.item == rhs.item
             && lhs.defaultAgentName == rhs.defaultAgentName
-            && lhs.isPending == rhs.isPending
-            && lhs.faceSeed == rhs.faceSeed
             && lhs.isLive == rhs.isLive
             && lhs.animatesRunning == rhs.animatesRunning
             && lhs.expandsOutput == rhs.expandsOutput
             && lhs.compactTools == rhs.compactTools
-            && lhs.answeringQuestion == rhs.answeringQuestion
-            && lhs.canAnswerQuestions == rhs.canAnswerQuestions
             && (lhs.reviewChanges == nil) == (rhs.reviewChanges == nil)
             && lhs.imageResources == rhs.imageResources
         else { return false }
-        if case .attachment = lhs.item.kind {
+        switch lhs.item.kind {
+        case .attachment:
             return lhs.attachmentIsLoading == rhs.attachmentIsLoading
                 && lhs.attachmentError == rhs.attachmentError
                 && lhs.attachmentData == rhs.attachmentData
                 && lhs.attachmentFile == rhs.attachmentFile
+        case .question:
+            return lhs.answeringQuestion == rhs.answeringQuestion
+                && lhs.canAnswerQuestions == rhs.canAnswerQuestions
+        case .approval:
+            return lhs.isPending == rhs.isPending
+        case .failed:
+            return lhs.faceSeed == rhs.faceSeed
+        default:
+            return true
         }
-        return true
     }
 }
 

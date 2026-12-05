@@ -13,6 +13,8 @@ final class WorkContinuityStore {
         let reference: WorkReference
         let openedAt: Date
     }
+    private var cached: (data: Data, visits: [Visit])?
+
     private struct Envelope: Codable {
         let version: Int
         var visits: [Visit]
@@ -34,7 +36,7 @@ final class WorkContinuityStore {
     }
 
     func recentConversations(scope: WorkReference.Scope, limit: Int = 4) -> [WorkReference] {
-        Array(read().filter { $0.reference.scope == scope }.prefix(max(0, limit))).map(\.reference)
+        read().lazy.filter { $0.reference.scope == scope }.prefix(max(0, limit)).map(\.reference)
     }
 
     func remember(_ reference: WorkReference, at date: Date = Date()) {
@@ -80,14 +82,24 @@ final class WorkContinuityStore {
     }
 
     private func read() -> [Visit] {
-        guard let data = defaults.data(forKey: key), data.count <= 256 * 1024,
-              let stored = try? JSONDecoder().decode(Envelope.self, from: data),
-              stored.version == 1 else { return [] }
-        return Array(stored.visits.sorted { $0.openedAt > $1.openedAt }.prefix(capacity))
+        guard let data = defaults.data(forKey: key), data.count <= 256 * 1024 else {
+            cached = nil
+            return []
+        }
+        if let cached, cached.data == data { return cached.visits }
+        guard let stored = try? JSONDecoder().decode(Envelope.self, from: data),
+              stored.version == 1 else {
+            cached = nil
+            return []
+        }
+        let visits = Array(stored.visits.sorted { $0.openedAt > $1.openedAt }.prefix(capacity))
+        cached = (data, visits)
+        return visits
     }
 
     private func write(_ visits: [Visit]) {
         guard let data = try? JSONEncoder().encode(Envelope(version: 1, visits: visits)) else { return }
         defaults.set(data, forKey: key)
+        cached = nil
     }
 }

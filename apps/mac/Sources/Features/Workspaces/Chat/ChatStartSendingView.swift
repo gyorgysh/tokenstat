@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-tokenstat-source-available
+import Metal
 import SwiftUI
 
 struct ChatStartSendingView: View {
@@ -38,8 +39,10 @@ struct ChatStartMeter: View {
 
     private static let period = 1.5
     private static let stagger = 0.16
-    private static let usesMetal = ProcessInfo.processInfo.arguments.contains("--metal-chat-rendering")
-        && !ProcessInfo.processInfo.arguments.contains("--native-chat-rendering")
+    private static let usesMetal: Bool = {
+        let arguments = ProcessInfo.processInfo.arguments
+        return !arguments.contains("--native-chat-rendering") && MTLCreateSystemDefaultDevice() != nil
+    }()
 
     var body: some View {
         GeometryReader { pane in

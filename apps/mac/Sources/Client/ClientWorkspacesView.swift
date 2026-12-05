@@ -1029,6 +1029,21 @@ struct ClientHost: Identifiable, Hashable {
     var machineID: String?
 }
 
+struct ClientMachineDirectoryInput: Hashable {
+    let hosts: [ClientHost]
+
+    init(account: Account?) {
+        let thisID = account?.thisMachineID
+        hosts = (account?.machines ?? []).compactMap { machine in
+            guard machine.isHost, let key = machine.publicIdentity, !key.isEmpty else { return nil }
+            if let thisID, machine.machineID == thisID { return nil }
+            let name = machine.label.flatMap { $0.isEmpty ? nil : $0 }
+                ?? machine.machineID ?? L10n.text("apple.clientworkspacesview.computer.76ed42d2")
+            return ClientHost(peerKey: key, name: name, online: machine.online, machineID: machine.machineID)
+        }
+    }
+}
+
 @Observable
 @MainActor
 final class ClientWorkspacesModel {
@@ -1076,42 +1091,48 @@ final class ClientWorkspacesModel {
     private(set) var thisDeviceName: String?
     var activeTerminal: ClientTerminalSession?
     @ObservationIgnored private var lastRecoverAt = Date.distantPast
-    @ObservationIgnored private var refreshGeneration = UUID()
     @ObservationIgnored private var retired = false
+    @ObservationIgnored private var directoryRefresh: (
+        ticket: UUID, input: ClientMachineDirectoryInput, generation: UInt64, task: Task<Void, Never>
+    )?
     @ObservationIgnored private var remoteRefresh: (ticket: UUID, peer: String, generation: UUID, task: Task<Void, Never>)?
 
     func refresh(account: Account?) async {
+        await refresh(directory: ClientMachineDirectoryInput(account: account))
+    }
+
+    func refresh(directory: ClientMachineDirectoryInput) async {
         guard !Task.isCancelled, !retired, ownerScope != nil, ownerScope == WorkSessionContext.shared.scope else { return }
-        let generation = UUID()
-        refreshGeneration = generation
-        let thisID = account?.thisMachineID
-        let machines = account?.machines ?? []
+        let generation = WorkSessionContext.shared.generation
+        if let flight = directoryRefresh, flight.input == directory, flight.generation == generation {
+            await flight.task.value
+            return
+        }
+        // A different machine list supersedes the pending read. An explicit
+        // refresh after completion starts a new read without a freshness delay.
+        directoryRefresh?.task.cancel()
+        let ticket = UUID()
+        let task = Task<Void, Never> { [weak self] in
+            await self?.performDirectoryRefresh(directory, generation: generation)
+        }
+        directoryRefresh = (ticket, directory, generation, task)
+        await task.value
+        if directoryRefresh?.ticket == ticket { directoryRefresh = nil }
+    }
+
+    private func performDirectoryRefresh(_ directory: ClientMachineDirectoryInput, generation: UInt64) async {
+        guard !Task.isCancelled, !retired, ownerScope == WorkSessionContext.shared.scope,
+              generation == WorkSessionContext.shared.generation else { return }
         let identity = try? await Bridge.machineIdentity()
-        guard !Task.isCancelled, !retired, refreshGeneration == generation,
-              ownerScope == WorkSessionContext.shared.scope else { return }
+        guard !Task.isCancelled, !retired, ownerScope == WorkSessionContext.shared.scope,
+              generation == WorkSessionContext.shared.generation else { return }
         let selfKey = identity?.key.lowercased()
         let nextDeviceName = {
             let label = identity?.label.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return label.isEmpty ? ClientDeviceName.marketing : label
         }()
         if thisDeviceName != nextDeviceName { thisDeviceName = nextDeviceName }
-        let nextHosts = machines.compactMap { machine -> ClientHost? in
-            guard machine.isHost else { return nil }
-            if let thisID, let mid = machine.machineID, mid == thisID { return nil }
-            if let selfKey, machine.publicIdentity?.lowercased() == selfKey { return nil }
-            guard let key = machine.publicIdentity, !key.isEmpty else { return nil }
-            let name: String = {
-                if let label = machine.label, !label.isEmpty { return label }
-                if let id = machine.machineID { return id }
-                return L10n.text("apple.clientworkspacesview.computer.76ed42d2")
-            }()
-            return ClientHost(
-                peerKey: key,
-                name: name,
-                online: machine.online,
-                machineID: machine.machineID
-            )
-        }
+        let nextHosts = directory.hosts.filter { $0.peerKey.lowercased() != selfKey }
         if hosts != nextHosts { hosts = nextHosts }
         let available = Set(nextHosts.map(\.peerKey))
         deniedHostKeys.formIntersection(available)
@@ -1580,7 +1601,8 @@ final class ClientWorkspacesModel {
 
     func deactivate() {
         retired = true
-        refreshGeneration = UUID()
+        directoryRefresh?.task.cancel()
+        directoryRefresh = nil
         backgroundSweep?.cancel()
         backgroundSweep = nil
         refreshBackgroundAfterSweep = false
