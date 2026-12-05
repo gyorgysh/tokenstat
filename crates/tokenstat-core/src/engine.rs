@@ -19,7 +19,7 @@ use crate::{ScanReport, timezone};
 /// The value is always an [`EquivalentValue`], never a charge. Subscription
 /// usage is valued the same way as metered usage, so this figure answers "what
 /// was this worth at list rates" and never "what were you billed".
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PricedBucket {
     pub key: String,
     pub counters: Counters,
@@ -47,6 +47,19 @@ impl PricedBucket {
     pub fn is_complete(&self) -> bool {
         self.unpriced_models.is_empty()
     }
+}
+
+/// Archive reports returned together by the Insights dashboard.
+pub struct InsightsSnapshot {
+    pub totals: Totals,
+    pub project_harnesses: Vec<SplitBucket>,
+    pub active_block: Option<UsageBlock>,
+    pub daily: Vec<PricedBucket>,
+    pub by_model: Vec<PricedBucket>,
+    pub by_project: Vec<PricedBucket>,
+    pub by_source: Vec<PricedBucket>,
+    pub by_profile: Vec<PricedBucket>,
+    pub by_session: Vec<PricedBucket>,
 }
 
 /// Open handle to the local archive plus the timezone used for bucketing.
@@ -208,6 +221,72 @@ impl Engine {
         Ok(priced)
     }
 
+    /// Aggregate the totals, leaderboards, and project/harness splits requested by Insights.
+    /// A session leaderboard always returns at most 80 rows.
+    pub fn insights_snapshot(
+        &self,
+        q: &Query,
+        prices: &PriceTable,
+    ) -> Result<InsightsSnapshot, CoreError> {
+        // An import can commit while SQLite sorts the event cursor. The
+        // fallback reports and active block must see those same events.
+        let transaction = self.store.insights_read_transaction()?;
+        let scan = self.store.insights_scan(q, prices)?;
+        let session_query = Query {
+            limit: Some(crate::store::insights::SESSION_LIMIT as u32),
+            ..q.clone()
+        };
+        let mut complete: [Vec<PricedBucket>; 6] = Default::default();
+        for (i, (board, group)) in scan
+            .boards
+            .into_iter()
+            .zip(crate::store::insights::GROUPS)
+            .enumerate()
+        {
+            complete[i] = match board {
+                Some(rows) => rows,
+                None => self.priced_report(
+                    group,
+                    if group == GroupBy::Session {
+                        &session_query
+                    } else {
+                        q
+                    },
+                    prices,
+                )?,
+            };
+        }
+        let [
+            daily,
+            by_model,
+            by_project,
+            by_source,
+            by_profile,
+            by_session,
+        ] = complete;
+        let snapshot = InsightsSnapshot {
+            totals: match scan.totals {
+                Some(t) => t,
+                None => self.totals(q)?,
+            },
+            project_harnesses: match scan.project_harnesses {
+                Some(rows) => rows,
+                None => self.report_split(GroupBy::Project, GroupBy::Source, q)?,
+            },
+            active_block: self.active_block(q)?,
+            daily,
+            by_model,
+            by_project,
+            by_source,
+            by_profile,
+            by_session,
+        };
+        if let Some(transaction) = transaction {
+            transaction.commit()?;
+        }
+        Ok(snapshot)
+    }
+
     /// [`Store::report_split`] with recovery rows folded when a side is source.
     pub fn report_split(
         &self,
@@ -257,7 +336,7 @@ fn fold_source_buckets(rows: Vec<Bucket>) -> Vec<Bucket> {
     merged
 }
 
-fn fold_priced_source_buckets(rows: Vec<PricedBucket>) -> Vec<PricedBucket> {
+pub(crate) fn fold_priced_source_buckets(rows: Vec<PricedBucket>) -> Vec<PricedBucket> {
     let mut merged: Vec<PricedBucket> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     for row in rows {
@@ -284,7 +363,7 @@ fn fold_priced_source_buckets(rows: Vec<PricedBucket>) -> Vec<PricedBucket> {
     merged
 }
 
-fn fold_split_source_keys(
+pub(crate) fn fold_split_source_keys(
     rows: Vec<SplitBucket>,
     group: GroupBy,
     split: GroupBy,
@@ -379,6 +458,224 @@ mod tests {
             billing: BillingMode::Plan,
             confidence: Confidence::Exact,
         }
+    }
+
+    fn check_snapshot(e: &Engine, q: &Query, prices: &PriceTable) {
+        let r = e.insights_snapshot(q, prices).unwrap();
+        assert_eq!(r.totals, e.totals(q).unwrap());
+        assert_eq!(
+            r.project_harnesses,
+            e.report_split(GroupBy::Project, GroupBy::Source, q)
+                .unwrap()
+        );
+        for (group, rows) in [
+            (GroupBy::Day, r.daily),
+            (GroupBy::Model, r.by_model),
+            (GroupBy::Source, r.by_source),
+            (GroupBy::Project, r.by_project),
+            (GroupBy::Profile, r.by_profile),
+            (GroupBy::Session, r.by_session),
+        ] {
+            let mut query = q.clone();
+            if group == GroupBy::Session {
+                query.limit = Some(80);
+            }
+            assert_eq!(
+                rows,
+                e.priced_report(group, &query, prices).unwrap(),
+                "{group:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn insights_scan_matches_filtered_ranked_reports_and_recovered_sources() {
+        let mut e = engine();
+        let book = PriceTable::parse(PRICES).unwrap();
+        check_snapshot(&e, &Query::default(), &book);
+        let mut events = Vec::new();
+        for i in 0..139 {
+            for (j, model) in [
+                "claude-opus-4-5",
+                "local:fixture",
+                "default",
+                "unknown-one",
+                "unknown-two",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut event = ev(&format!("{i}/{j}"), model, &format!("session-{i}"));
+                event.ts = Timestamp::from_ms(1_700_000_000_000 + (i % 7) * 86_400_000);
+                event.project = format!("project-{}", i % 3);
+                event.profile_id = (i % 4 == 0).then(|| "other".into());
+                event.source = match i % 3 {
+                    0 => SourceId::Codex,
+                    1 => SourceId::ClaudeCode,
+                    _ => SourceId::ClaudeCodeRollup,
+                };
+                event.billing = if i % 2 == 0 {
+                    BillingMode::Plan
+                } else {
+                    BillingMode::Metered
+                };
+                event.counters.input_fresh = (i % 5 != 0).then_some(31);
+                event.counters.output = Some((i as u64 + 1) * (j as u64 + 1));
+                events.push(event);
+            }
+        }
+        e.store_mut()
+            .insert_events(&events, &jiff::tz::TimeZone::UTC)
+            .unwrap();
+        for query in [
+            Query::default(),
+            Query {
+                limit: Some(1),
+                ..Query::default()
+            },
+            Query {
+                limit: Some(0),
+                ..Query::default()
+            },
+            Query {
+                since: Some("2023-11-15".into()),
+                until: Some("2023-11-17".into()),
+                billing: Some(BillingMode::Metered),
+                ..Query::default()
+            },
+            Query {
+                model: Some("unknown-one".into()),
+                project: Some("project-1".into()),
+                ..Query::default()
+            },
+            Query {
+                model: Some("missing".into()),
+                ..Query::default()
+            },
+        ] {
+            check_snapshot(&e, &query, &book);
+        }
+        let scan = e.store().insights_scan(&Query::default(), &book).unwrap();
+        assert!(scan.boards[5].as_ref().is_some_and(|rows| rows.len() == 80));
+        assert!(scan.totals.is_some() && scan.project_harnesses.is_some());
+    }
+
+    #[test]
+    fn insights_falls_back_for_ambiguous_ranks_or_an_overflowing_sql_rank() {
+        let mut e = engine();
+        let prices = PriceTable::parse(PRICES).unwrap();
+        let mut events = Vec::new();
+        for i in 0..85 {
+            for (j, model) in ["unknown-a", "unknown-b"].into_iter().enumerate() {
+                let mut event = ev(&format!("{i}-{j}"), model, &format!("s-{i}"));
+                event.counters.input_fresh = None;
+                event.counters.output = Some(5);
+                events.push(event);
+            }
+        }
+        e.store_mut()
+            .insert_events(&events, &jiff::tz::TimeZone::UTC)
+            .unwrap();
+        let scan = e.store().insights_scan(&Query::default(), &prices).unwrap();
+        assert!(scan.boards[0].is_none() && scan.boards[5].is_none());
+        check_snapshot(&e, &Query::default(), &prices);
+
+        let mut huge = ev("huge", "local:overflow", "one");
+        huge.counters.input_fresh = Some(i64::MAX as u64);
+        huge.counters.output = Some(1);
+        e.store_mut()
+            .insert_events(&[huge], &jiff::tz::TimeZone::UTC)
+            .unwrap();
+        let q = Query {
+            model: Some("local:overflow".into()),
+            ..Query::default()
+        };
+        let scan = e.store().insights_scan(&q, &prices).unwrap();
+        assert!(scan.totals.is_none());
+        check_snapshot(&e, &q, &prices);
+    }
+
+    #[test]
+    fn insights_preserves_custom_rates_and_zero_cost_models() {
+        let mut e = engine();
+        let prices = PriceTable::parse(r#"{"effective_from":"2026-01-01","models":[
+          {"match":"refund","input":-1.0,"output":0.0,"cache_read":0.0,"cache_write_5m":0.0,"cache_write_1h":0.0},
+          {"match":"free-tier","input":0.0,"output":0.0,"cache_read":0.0,"cache_write_5m":0.0,"cache_write_1h":0.0}
+        ]}"#).unwrap();
+        for (i, model) in ["refund", "free-tier", "local:only", "default"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut event = ev(model, model, "one");
+            event.counters.output = Some(i as u64);
+            e.store_mut()
+                .insert_events(&[event], &jiff::tz::TimeZone::UTC)
+                .unwrap();
+        }
+        check_snapshot(&e, &Query::default(), &prices);
+        let r = e.insights_snapshot(&Query::default(), &prices).unwrap();
+        let find = |key: &str| r.by_model.iter().find(|r| r.key == key).unwrap();
+        assert!(find("refund").value.micros() < 0);
+        let free = find("free-tier");
+        assert_eq!(free.value.micros(), 0);
+        assert!(!free.local && !free.estimated && free.is_complete());
+        assert!(find("local:only").local && find("default").estimated);
+        check_snapshot(
+            &e,
+            &Query {
+                limit: Some(1),
+                ..Query::default()
+            },
+            &prices,
+        );
+    }
+
+    #[test]
+    fn insights_uses_sql_for_an_oversized_session_identifier() {
+        let mut e = engine();
+        let prices = PriceTable::parse(PRICES).unwrap();
+        let event = ev("wide", "claude-opus-4-5", &"s".repeat(65_537));
+        e.store_mut()
+            .insert_events(&[event], &jiff::tz::TimeZone::UTC)
+            .unwrap();
+        let q = Query::default();
+        let scan = e.store().insights_scan(&q, &prices).unwrap();
+        assert!(scan.totals.is_none() && scan.boards.iter().all(Option::is_none));
+        check_snapshot(&e, &q, &prices);
+    }
+
+    #[test]
+    fn insights_reads_stay_pinned_while_an_import_commits() {
+        let e = engine();
+        let mut importer = Engine::open(Some(e.db_path()), Some("UTC")).unwrap();
+        let prices = PriceTable::parse(PRICES).unwrap();
+        let q = Query::default();
+        let read = e.store().insights_read_transaction().unwrap().unwrap();
+        assert_eq!(
+            e.store()
+                .insights_scan(&q, &prices)
+                .unwrap()
+                .totals
+                .unwrap()
+                .events,
+            0
+        );
+        importer
+            .store_mut()
+            .insert_events(
+                &[ev("new", "claude-opus-4-5", "s")],
+                &jiff::tz::TimeZone::UTC,
+            )
+            .unwrap();
+        assert_eq!(e.totals(&q).unwrap().events, 0);
+        assert!(
+            e.priced_report(GroupBy::Day, &q, &prices)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(e.insights_snapshot(&q, &prices).unwrap().totals.events, 0);
+        read.commit().unwrap();
+        assert_eq!(e.insights_snapshot(&q, &prices).unwrap().totals.events, 1);
     }
 
     #[test]

@@ -1062,19 +1062,6 @@ fn note_slow_archive_query(query: &str, elapsed: std::time::Duration) {
     }
 }
 
-fn group_name(group: GroupBy) -> &'static str {
-    match group {
-        GroupBy::Day => "day",
-        GroupBy::Week => "week",
-        GroupBy::Month => "month",
-        GroupBy::Model => "model",
-        GroupBy::Project => "project",
-        GroupBy::Source => "source",
-        GroupBy::Profile => "profile",
-        GroupBy::Session => "session",
-    }
-}
-
 #[cfg(feature = "local-host")]
 fn refuse_remote_profile(profile: Option<&str>) -> Result<(), String> {
     if profile.is_some() && crate::request_context::remote_peer().is_some() {
@@ -1169,40 +1156,26 @@ fn dispatch(s: &mut Session, method: &str, params: &str) -> Result<Value, Dispat
             let p: QueryParams = parse(params)?;
             with_session(s, |b| {
                 let query = Query::from(p.query);
-                let mut sessions = query.clone();
-                sessions.limit = Some(80);
                 let engine = b.engine()?;
-                let priced = |group, query: &Query| -> Result<Vec<BucketDto>, DispatchError> {
-                    let started = Instant::now();
-                    let rows = engine.priced_report(group, query, &b.prices);
-                    note_slow_archive_query(group_name(group), started.elapsed());
-                    Ok(rows.envelope()?.into_iter().map(BucketDto::from).collect())
-                };
                 let started = Instant::now();
-                let project_harnesses = engine
-                    .report_split(GroupBy::Project, GroupBy::Source, &query)
-                    .envelope()?
-                    .into_iter()
-                    .map(SplitBucketDto::from)
-                    .collect();
-                note_slow_archive_query("project_by_source", started.elapsed());
-                let started = Instant::now();
-                let totals = TotalsDto::from(engine.totals(&query).envelope()?);
-                note_slow_archive_query("totals", started.elapsed());
-                let started = Instant::now();
-                let active_block = engine.active_block(&query).envelope()?.map(BlockDto::from);
-                note_slow_archive_query("active_block", started.elapsed());
+                let reports = engine.insights_snapshot(&query, &b.prices).envelope()?;
+                note_slow_archive_query("insights_snapshot", started.elapsed());
+                let to_dtos = |rows: Vec<_>| rows.into_iter().map(BucketDto::from).collect();
                 let snapshot = InsightsSnapshotDto {
                     info: info_dto(b),
-                    totals,
-                    daily: priced(GroupBy::Day, &query)?,
-                    by_model: priced(GroupBy::Model, &query)?,
-                    by_project: priced(GroupBy::Project, &query)?,
-                    by_source: priced(GroupBy::Source, &query)?,
-                    by_profile: priced(GroupBy::Profile, &query)?,
-                    by_session: priced(GroupBy::Session, &sessions)?,
-                    active_block,
-                    project_harnesses,
+                    totals: TotalsDto::from(reports.totals),
+                    daily: to_dtos(reports.daily),
+                    by_model: to_dtos(reports.by_model),
+                    by_project: to_dtos(reports.by_project),
+                    by_source: to_dtos(reports.by_source),
+                    by_profile: to_dtos(reports.by_profile),
+                    by_session: to_dtos(reports.by_session),
+                    active_block: reports.active_block.map(BlockDto::from),
+                    project_harnesses: reports
+                        .project_harnesses
+                        .into_iter()
+                        .map(SplitBucketDto::from)
+                        .collect(),
                 };
                 serde_json::to_value(snapshot).envelope()
             })

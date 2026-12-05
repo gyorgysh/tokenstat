@@ -22,6 +22,7 @@ use crate::model::{BillingMode, Counters, EventId, UsageEvent};
 use crate::sync_payload::SyncRollupBucket;
 use crate::watermark::Watermark;
 
+pub(crate) mod insights;
 mod vendor_totals;
 pub use vendor_totals::VendorHour;
 
@@ -122,7 +123,7 @@ pub struct Bucket {
 /// cannot be valued from its own totals and has to be split by model first.
 /// And any "what ran where" question is a split: which harnesses touched this
 /// project, which models a session used.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SplitBucket {
     /// The requested grouping key: a date, project path, source, and so on.
     pub key: String,
@@ -228,7 +229,7 @@ pub struct Query {
 }
 
 /// Totals across everything the archive holds.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Totals {
     pub counters: Counters,
     pub events: u64,
