@@ -32,6 +32,7 @@ struct RootView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var route: Route = .global(.home)
+    @State private var navigationGeneration: UInt64 = 0
     @State private var chatWarmTask: Task<Void, Never>?
     @State private var showWorkSearch = false
     @State private var ecosystemSearchTerm = ""
@@ -428,7 +429,7 @@ struct RootView: View {
             if launch.hostReady, placeSettled {
                 mainChrome
             } else {
-                LaunchSplashView(isFullScreen: isFullScreen)
+                LaunchSplashView(isFullScreen: isFullScreen, hostTakingLonger: launch.hostTakingLonger)
             }
         }
         .environment(\.hostReady, launch.hostReady)
@@ -467,9 +468,16 @@ struct RootView: View {
         }
         .task {
             await launch.prepare()
-            await WorkSessionContext.shared.resolveLocalHostIdentity()
         }
         .task {
+            await launch.showSlowStartup()
+        }
+        .task(id: launch.hostReady) {
+            guard launch.hostReady, !Task.isCancelled else { return }
+            await WorkSessionContext.shared.resolveLocalHostIdentity()
+        }
+        .task(id: launch.hostReady) {
+            guard launch.hostReady else { return }
             await settleLaunchPlace()
         }
         .onChange(of: launch.hostReady) { _, ready in
@@ -4089,32 +4097,37 @@ struct RootView: View {
     }
 
     private func settleLaunchPlace() async {
+        guard !placeSettled, !Task.isCancelled else { return }
         defer { placeSettled = true }
-        await BridgeLaunch.wait()
-        guard !ecosystemNavigation.hasRequestedNavigation, WorkPlaceLaunch.claim(), LaunchPreferences.restoresLocation, let stored = WorkContinuityStore.shared.place() else { return }
+        guard navigationGeneration == 0, !ecosystemNavigation.hasRequestedNavigation,
+              WorkPlaceLaunch.claim(), LaunchPreferences.restoresLocation,
+              let stored = WorkContinuityStore.shared.place() else { return }
         if let section = stored.globalSection {
             if let global = GlobalSection(rawValue: section), global != .account {
                 navigate(to: .global(global))
             }
             return
         }
-        await WorkSessionContext.shared.resolveLocalHostIdentity()
         let deadline = ContinuousClock.now + Self.placeDeadline
-        let folderIsRemote = stored.folder?.hostIdentity != WorkSessionContext.shared.localHostIdentity
-        if folderIsRemote {
-            while WorkSessionContext.shared.scope == nil {
-                guard ContinuousClock.now < deadline else { return }
-                try? await Task.sleep(for: .milliseconds(40))
-                guard !Task.isCancelled else { return }
-            }
-            Task { await workspaces.loadRemote() }
-        }
+        let session = WorkSessionContext.shared
+        var verifiedGeneration: UInt64?
+        var requestedRemoteDirectory = false
         while ContinuousClock.now < deadline {
+            guard !Task.isCancelled, navigationGeneration == 0,
+                  !ecosystemNavigation.hasRequestedNavigation else { return }
+            if let verifiedGeneration, verifiedGeneration != session.generation { return }
+            if session.scope != nil { verifiedGeneration = session.generation }
+            let localIdentity = session.localHostIdentity
+            if !requestedRemoteDirectory, let localIdentity, let folder = stored.folder,
+               localIdentity != folder.hostIdentity, session.scope == folder.scope {
+                requestedRemoteDirectory = true
+                Task { await workspaces.loadRemote() }
+            }
             let destination = WorkPlaceRestoration.destination(
                 place: stored,
                 folderIDs: workspaces.folders.map(\.id),
-                scope: WorkSessionContext.shared.scope,
-                localHostIdentity: WorkSessionContext.shared.localHostIdentity
+                scope: session.scope,
+                localHostIdentity: localIdentity
             )
             if case let .workspace(folderID, name)? = destination,
                let section = WorkspaceSection(rawValue: name) {
@@ -4124,7 +4137,6 @@ struct RootView: View {
                 return
             }
             try? await Task.sleep(for: .milliseconds(60))
-            guard !Task.isCancelled else { return }
         }
     }
 
@@ -4140,6 +4152,7 @@ struct RootView: View {
         var transaction = Transaction()
         transaction.animation = nil
         withTransaction(transaction) {
+            if !placeSettled { navigationGeneration &+= 1 }
             if route != next { route = next }
             rememberPlace(next)
             #if os(macOS)

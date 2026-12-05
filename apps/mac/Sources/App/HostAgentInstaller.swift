@@ -74,6 +74,10 @@ enum HostAgentInstaller {
     /// is reserved for a first install, a changed plist, or a job definition
     /// launchd is still running from an older install at another path.
     static func installAndStart() throws {
+        try installAndStart(reconcilingPolicy: false)
+    }
+
+    private static func installAndStart(reconcilingPolicy: Bool) throws {
         guard !hasNewerHelper else { throw InstallerError.newerHelper }
         let fileManager = FileManager.default
         let applicationSupport = try fileManager.url(
@@ -110,7 +114,9 @@ enum HostAgentInstaller {
         #endif
 
         let plist = launchAgents.appendingPathComponent("\(label).plist")
-        let alwaysOn = resolvedAlwaysOn()
+        // Launch reconciles the latest durable setting, including a change
+        // made by another process while this window was opening.
+        let alwaysOn = (reconcilingPolicy ? storedAlwaysOn() : nil) ?? resolvedAlwaysOn()
         let contents: [String: Any] = [
             "Label": label,
             "ProgramArguments": [helper.path],
@@ -310,6 +316,14 @@ enum HostAgentInstaller {
             cachedAlwaysOn = previous
             throw error
         }
+    }
+
+    /// The host persists its hardware default on first start and saves each
+    /// explicit change before acknowledging it. An unchanged loaded policy
+    /// does not require an extra install or a launchd restart.
+    static func reconcileLaunchPolicy() {
+        guard let stored = storedAlwaysOn(), stored != loadedPlistKeepAlive() else { return }
+        try? installAndStart(reconcilingPolicy: true)
     }
 
     private static let quitProbePatience: TimeInterval = 0.5

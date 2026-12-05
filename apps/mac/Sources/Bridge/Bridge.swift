@@ -116,9 +116,11 @@ enum Bridge {
 
     private struct HostProtocol: Decodable { let protocolVersion: String }
 
-    private static func hostProtocolReply(_ transport: Transport) -> BridgeEnvelope<HostProtocol>? {
+    private static func hostProtocolReply(
+        _ transport: Transport, patience: TimeInterval = Patience.interactive
+    ) -> BridgeEnvelope<HostProtocol>? {
         guard let response = try? transport.call(
-            method: "protocol", params: "{}", patience: Patience.interactive
+            method: "protocol", params: "{}", patience: patience
         ) else { return nil }
         return try? JSONDecoder().decode(BridgeEnvelope<HostProtocol>.self, from: Data(response.utf8))
     }
@@ -690,6 +692,22 @@ enum Bridge {
     static func info() async throws -> Info {
         try await background("info", as: Info.self)
     }
+
+    #if os(macOS)
+    /// `protocol` is sessionless. Archive reads can queue behind scans even
+    /// after the helper is available to the window.
+    static func launchHostResponding() async -> Bool {
+        let current = currentRoute
+        guard current.isHosted else { return true }
+        let transport = current.transport
+        return (try? await offMainActor {
+            guard let reply = hostProtocolReply(transport, patience: 1), reply.ok else { return false }
+            // Even a version mismatch should open the window; ordinary RPCs
+            // will report compatibility as before.
+            return reply.result?.protocolVersion.isEmpty == false
+        }) ?? false
+    }
+    #endif
 
     static func hostSettled() async -> Bool {
         do {

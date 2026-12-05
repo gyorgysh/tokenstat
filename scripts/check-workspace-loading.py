@@ -91,3 +91,61 @@ with tempfile.TemporaryDirectory(prefix='tokenstat-workspace-loading-') as tempo
                     str(root / 'apps/mac/Sources/Features/Workspaces/WorkspaceDirectoryPresentation.swift'),
                     str(path / 'main.swift'), '-o', str(path / 'check')], check=True)
     subprocess.run([str(path / 'check')], check=True)
+
+# The Mac shell can open while archive-backed workspace reads are still
+# pending. Compile the production launch probe with a read-only transport.
+bridge = (root / 'apps/mac/Sources/Bridge/Bridge.swift').read_text()
+probe = '\n'.join(bridge[bridge.index(marker):bridge.index('\n    }', bridge.index(marker)) + 6]
+                  for marker in ('    private static func hostProtocolReply(',
+                                 '    static func launchHostResponding('))
+swift = r'''import Foundation
+protocol Transport: Sendable {
+    func call(method: String, params: String, patience: TimeInterval) throws -> String
+}
+struct Fixture: Transport {
+    enum Failure: Error { case unavailable }
+    var reply: String?
+    var permitsCall = true
+    func call(method: String, params: String, patience: TimeInterval) throws -> String {
+        precondition(permitsCall && method == "protocol" && params == "{}" && patience <= 1,
+                     "The launch probe must bypass archive reads and use short socket patience")
+        guard let reply else { throw Failure.unavailable }
+        return reply
+    }
+}
+enum Bridge {
+    enum Patience { static let interactive: TimeInterval = 10 }
+    struct HostProtocol: Decodable { let protocolVersion: String }
+    struct Route { let isHosted: Bool; let transport: Fixture }
+    static var currentRoute = Route(isHosted: false, transport: Fixture(permitsCall: false))
+    static func offMainActor<T: Sendable>(_ work: @Sendable @escaping () throws -> T) async throws -> T {
+        try await Task.detached(operation: work).value
+    }
+''' + probe + r'''
+}
+@main struct StartupTests {
+    static func main() async {
+        let fallback = await Bridge.launchHostResponding()
+        precondition(fallback, "After transport selection, in-process startup must open without an archive read")
+        for (reply, expected) in [
+            (#"{"ok":true,"result":{"protocolVersion":"99"}}"#, true),
+            (#"{"ok":false,"error":{"code":"host_busy","message":"Occupied"}}"#, false),
+            (#"{"ok":true,"result":{"protocolVersion":""}}"#, false),
+            (nil, false),
+        ] {
+            Bridge.currentRoute = .init(isHosted: true, transport: Fixture(reply: reply))
+            let responded = await Bridge.launchHostResponding()
+            precondition(responded == expected,
+                         "Responsive hosts may open the shell even when ordinary RPCs report incompatibility")
+        }
+        print("PASS: startup probe bypasses archive work and handles fallback, incompatible, busy and unavailable hosts")
+    }
+}
+'''
+with tempfile.TemporaryDirectory(prefix='tokenstat-launch-probe-') as temporary:
+    path = Path(temporary)
+    (path / 'main.swift').write_text(swift)
+    subprocess.run(['swiftc', '-parse-as-library', '-swift-version', '5',
+                    str(root / 'apps/mac/Sources/Bridge/BridgeEnvelope.swift'),
+                    str(path / 'main.swift'), '-o', str(path / 'check')], check=True)
+    subprocess.run([str(path / 'check')], check=True)
