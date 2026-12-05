@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-tokenstat-source-available
 import SwiftUI
+import Metal
 
 final class AsciiClock {
     private(set) var time: Double
@@ -29,7 +30,10 @@ struct AsciiBackdropView: View {
     var veil: Double = 0.4
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var phase
+    @Environment(\.displayScale) private var displayScale
     @State private var clock: AsciiClock
+    private static let metalAvailable = !ProcessInfo.processInfo.arguments.contains("--native-chat-rendering")
+        && MTLCreateSystemDefaultDevice() != nil
 
     init(scene: AsciiScene, palette: AsciiPalette, working: Bool = false, paused: Bool = false, lane: CGFloat? = nil,
          cellSize: CGFloat = 14, speed: Double = 1, veil: Double = 0.4, start: Double = 12) {
@@ -46,6 +50,8 @@ struct AsciiBackdropView: View {
 
     var body: some View {
         let still = paused || reduceMotion || phase != .active
+        let usesMetal = Self.metalAvailable && (scene.id == AsciiScenes.dotWaves.id || scene.id == AsciiScenes.dotCode.id)
+        let atlas = usesMetal ? AsciiBackdropAtlas.image(cell: cellSize, scale: displayScale) : nil
         ZStack {
             AsciiColor.color(palette.bg)
             GeometryReader { geometry in
@@ -55,10 +61,18 @@ struct AsciiBackdropView: View {
             }
             TimelineView(.animation(minimumInterval: 1 / 15, paused: still)) { context in
                 let t = still ? clock.time : clock.advance(to: context.date, rate: speed * (working ? 3 : 1))
-                Canvas(rendersAsynchronously: true) { graphics, size in
-                    var sink = AsciiGraphicsSink(context: graphics, cell: effectiveCell, light: palette.light)
-                    AsciiRenderer.draw(scene, palette: palette, into: &sink, size: size, time: t, cell: effectiveCell,
-                                       veil: veil, lane: lane)
+                if let atlas {
+                    GeometryReader { geometry in
+                        Rectangle()
+                            .fill(Color.white.opacity(0.001))
+                            .colorEffect(dots(size: geometry.size, time: t, atlas: atlas))
+                    }
+                } else {
+                    Canvas(rendersAsynchronously: true) { graphics, size in
+                        var sink = AsciiGraphicsSink(context: graphics, cell: cellSize, light: palette.light)
+                        AsciiRenderer.draw(scene, palette: palette, into: &sink, size: size, time: t, cell: cellSize,
+                                           veil: veil, lane: lane)
+                    }
                 }
             }
         }
@@ -67,7 +81,48 @@ struct AsciiBackdropView: View {
         .accessibilityHidden(true)
     }
 
-    private var effectiveCell: CGFloat { cellSize }
+    private func dots(size: CGSize, time: Double, atlas: Image) -> Shader {
+        let colors = palette.ramp.map { Shader.Argument.color(AsciiColor.color($0)) }
+        let lane = lane.map { min($0, size.width) + cellSize * 4 } ?? 0
+        return ShaderLibrary.asciiBackdropDots(
+            .float2(size), .float(cellSize), .float(time), .float(scene.id == AsciiScenes.dotCode.id ? 1 : 0),
+            .float(palette.light ? 1 : 0), .float(lane), .float(veil), .color(AsciiColor.color(palette.bg)),
+            colors[0], colors[1], colors[2], colors[3], colors[4],
+            .color(AsciiColor.color(palette.codeLow)), .color(AsciiColor.color(palette.codeHigh)),
+            .color(AsciiColor.color(palette.codeInk)), .image(atlas)
+        )
+    }
+}
+
+@MainActor
+private final class AsciiBackdropAtlas {
+    private static let cache: NSCache<NSString, AsciiBackdropAtlas> = {
+        let cache = NSCache<NSString, AsciiBackdropAtlas>()
+        cache.countLimit = 8
+        return cache
+    }()
+    let image: Image
+    private init(_ image: Image) { self.image = image }
+
+    static func image(cell: CGFloat, scale: CGFloat) -> Image? {
+        guard cell.isFinite, scale.isFinite, (1...48).contains(cell), (1...4).contains(scale) else { return nil }
+        let key = "\(cell)@\(scale)" as NSString
+        if let cached = cache.object(forKey: key) { return cached.image }
+        let glyphs = HStack(spacing: 0) {
+            ForEach(AsciiScenes.codeGlyphs, id: \.self) { glyph in
+                Text(String(glyph))
+                    .font(Theme.mono((cell * 0.66).rounded(), weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: cell, height: cell)
+            }
+        }
+        let renderer = ImageRenderer(content: glyphs)
+        renderer.scale = scale
+        guard let pixels = renderer.cgImage else { return nil }
+        let image = Image(decorative: pixels, scale: scale)
+        cache.setObject(AsciiBackdropAtlas(image), forKey: key)
+        return image
+    }
 }
 
 protocol AsciiSink {

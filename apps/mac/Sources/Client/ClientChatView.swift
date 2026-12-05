@@ -1855,6 +1855,9 @@ struct ClientChatThread: View {
                     }
                 }
             }
+            #if DEBUG
+            .modifier(MetalChatViewportModifier(scope: reading.reference.map(AnyHashable.init)))
+            #endif
             .transcriptOpensAtEnd()
             .preserveStreamingScrollback(!follow.pinned && !follow.settling, window: window)
             .chatDropSurface(enabled: acceptsDrops, isTargeted: $transcriptDropTargeted, receive: receive)

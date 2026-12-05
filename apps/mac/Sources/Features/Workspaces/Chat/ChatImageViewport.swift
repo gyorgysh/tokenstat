@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-tokenstat-source-available
 import SwiftUI
+import CoreImage
+import MetalKit
+import os
 #if os(macOS)
 import AppKit
 #else
@@ -35,6 +38,14 @@ private final class ChatImageClipView: NSClipView {
 
 final class ChatImageScrollView: NSScrollView {
     private let picture = NSImageView()
+    private lazy var metalPicture: ChatMetalImageView? = {
+        guard let view = ChatMetalImageView.make() else { return nil }
+        view.frame = picture.bounds
+        view.autoresizingMask = [.width, .height]
+        view.onReady = { [weak self] in self?.picture.image = nil }
+        picture.addSubview(view)
+        return view
+    }()
     private var pixels: CGImage?
     private var fittedViewport = CGSize.zero
     private var applying = false
@@ -65,6 +76,7 @@ final class ChatImageScrollView: NSScrollView {
         if pixels !== image {
             pixels = image; picture.image = NSImage(cgImage: image, size: .zero)
             fittedViewport = .zero
+            metalPicture?.show(image)
         }
         fitIfNeeded()
         if abs(magnification - zoom) > 0.001 {
@@ -142,6 +154,14 @@ extension ChatImageViewport: UIViewRepresentable {
 
 final class ChatImageScrollView: UIScrollView, UIScrollViewDelegate {
     private let picture = UIImageView()
+    private lazy var metalPicture: ChatMetalImageView? = {
+        guard let view = ChatMetalImageView.make() else { return nil }
+        view.frame = picture.bounds
+        view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.onReady = { [weak self] in self?.picture.image = nil }
+        picture.addSubview(view)
+        return view
+    }()
     private var pixels: CGImage?
     private var fittedViewport = CGSize.zero
     private var applying = false
@@ -172,6 +192,7 @@ final class ChatImageScrollView: UIScrollView, UIScrollViewDelegate {
         applying = true; defer { applying = false }
         if pixels !== image {
             pixels = image; picture.image = UIImage(cgImage: image); fittedViewport = .zero
+            metalPicture?.show(image)
         }
         fitIfNeeded()
         // A SwiftUI update may echo an earlier pinch value. UIKit owns the
@@ -230,3 +251,169 @@ final class ChatImageScrollView: UIScrollView, UIScrollViewDelegate {
     }
 }
 #endif
+
+/// Draw the decoded image once at its pixel size. The scroll view still owns
+/// zoom, paging and hit testing during presentation.
+@MainActor
+private final class ChatMetalImageView: MTKView, MTKViewDelegate {
+    @MainActor
+    private final class TextureEntry {
+        let image: CGImage
+        let texture: MTLTexture
+        var key: NSValue { NSValue(pointer: Unmanaged.passUnretained(image).toOpaque()) }
+        init(image: CGImage, texture: MTLTexture) { self.image = image; self.texture = texture }
+    }
+
+    private struct Renderer {
+        let queue: MTLCommandQueue
+        let context: CIContext
+        let textures = NSCache<NSValue, TextureEntry>()
+
+        init(queue: MTLCommandQueue) {
+            self.queue = queue
+            context = CIContext(mtlCommandQueue: queue, options: [.cacheIntermediates: false])
+            textures.countLimit = 6
+            #if os(macOS)
+            textures.totalCostLimit = 48 * 1024 * 1024
+            #else
+            textures.totalCostLimit = 16 * 1024 * 1024
+            #endif
+        }
+    }
+    private static let renderer: Renderer? = {
+        let arguments = ProcessInfo.processInfo.arguments
+        guard !arguments.contains("--native-chat-rendering"),
+              arguments.contains("--metal-chat-rendering") || arguments.contains("--metal-chat-images"),
+              let device = MTLCreateSystemDefaultDevice(),
+              let queue = device.makeCommandQueue() else { return nil }
+        return Renderer(queue: queue)
+    }()
+    private static let sRGB = CGColorSpace(name: CGColorSpace.sRGB)
+    private static let trace = ProcessInfo.processInfo.arguments.contains("--metal-chat-log")
+    private static let log = Logger(subsystem: "ai.tokenstat.tokenstat", category: "metal-chat")
+    private var image: CGImage?
+    private var revision = 0
+    private var submittedRevision: Int?
+    private var metalLayer: CAMetalLayer? { layer as? CAMetalLayer }
+    var onReady: (() -> Void)?
+
+    static func make() -> ChatMetalImageView? {
+        guard let renderer else { return nil }
+        return ChatMetalImageView(frame: .zero, device: renderer.queue.device)
+    }
+
+    override init(frame: CGRect, device: MTLDevice?) {
+        super.init(frame: frame, device: device)
+        autoResizeDrawable = false
+        framebufferOnly = false
+        isPaused = true
+        enableSetNeedsDisplay = true
+        colorPixelFormat = .bgra8Unorm
+        delegate = self
+        metalLayer?.colorspace = Self.sRGB
+        metalLayer?.isOpaque = false
+        metalLayer?.maximumDrawableCount = 2
+        #if os(macOS)
+        setAccessibilityElement(false)
+        #else
+        isOpaque = false
+        isUserInteractionEnabled = false
+        accessibilityElementsHidden = true
+        #endif
+    }
+
+    required init(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    #if os(macOS)
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func layout() { super.layout(); scheduleDraw() }
+    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); scheduleDraw() }
+    #else
+    override func layoutSubviews() { super.layoutSubviews(); scheduleDraw() }
+    override func didMoveToWindow() { super.didMoveToWindow(); scheduleDraw() }
+    #endif
+
+    func show(_ pixels: CGImage) {
+        revision &+= 1
+        metalLayer?.opacity = 0
+        image = nil
+        guard pixels.colorSpace?.name == CGColorSpace.sRGB, !pixels.bitmapInfo.contains(.floatComponents),
+              pixels.bitsPerComponent == 8 else { return }
+        image = pixels
+        drawableSize = CGSize(width: pixels.width, height: pixels.height)
+        scheduleDraw()
+    }
+
+    private func scheduleDraw() {
+        guard window != nil, !bounds.isEmpty, image != nil, submittedRevision != revision else { return }
+        #if os(macOS)
+        needsDisplay = true
+        #else
+        setNeedsDisplay()
+        #endif
+    }
+
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+
+    func draw(in view: MTKView) {
+        guard let image, let renderer = Self.renderer, let colorSpace = Self.sRGB,
+              submittedRevision != revision, let drawable = currentDrawable,
+              let command = renderer.queue.makeCommandBuffer() else { return }
+        let revision = revision
+        let trace = Self.trace
+        let log = Self.log
+        let width = drawable.texture.width, height = drawable.texture.height
+        let key = NSValue(pointer: Unmanaged.passUnretained(image).toOpaque())
+        let cache = renderer.textures
+        let cached = cache.object(forKey: key)
+        let cost = width * height * 4
+        let entry: TextureEntry?
+        if let cached {
+            entry = cached
+        } else if cost <= cache.totalCostLimit {
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm,
+                                                                       width: width, height: height, mipmapped: false)
+            descriptor.storageMode = .private
+            descriptor.usage = [.shaderRead, .shaderWrite, .renderTarget]
+            entry = renderer.queue.device.makeTexture(descriptor: descriptor).map {
+                TextureEntry(image: image, texture: $0)
+            }
+        } else {
+            entry = nil
+        }
+        if let entry {
+            if cached == nil {
+                // Core Image renders offscreen textures in its own vertical
+                // coordinate space. A blit into a drawable preserves that
+                // layout, so orient the cached pixels for presentation here.
+                let pixels = CIImage(cgImage: image).oriented(.downMirrored)
+                renderer.context.render(pixels, to: entry.texture, commandBuffer: command,
+                                        bounds: CGRect(x: 0, y: 0, width: width, height: height), colorSpace: colorSpace)
+            }
+            guard let copy = command.makeBlitCommandEncoder() else { return }
+            copy.copy(from: entry.texture, sourceSlice: 0, sourceLevel: 0, to: drawable.texture,
+                      destinationSlice: 0, destinationLevel: 0, sliceCount: 1, levelCount: 1)
+            copy.endEncoding()
+        } else {
+            renderer.context.render(CIImage(cgImage: image), to: drawable.texture, commandBuffer: command,
+                                    bounds: CGRect(x: 0, y: 0, width: width, height: height), colorSpace: colorSpace)
+        }
+        let reused = cached != nil
+        submittedRevision = revision
+        command.addCompletedHandler { [weak self] result in
+            guard result.status == .completed else { return }
+            if trace {
+                let gpu = (result.gpuEndTime - result.gpuStartTime) * 1000
+                log.notice("image rendered width=\(width, privacy: .public) height=\(height, privacy: .public) cached=\(reused, privacy: .public) gpu_ms=\(gpu, privacy: .public)")
+            }
+            DispatchQueue.main.async {
+                if let entry, !reused { Self.renderer?.textures.setObject(entry, forKey: entry.key, cost: cost) }
+                guard let self, self.revision == revision else { return }
+                self.metalLayer?.opacity = 1
+                self.onReady?()
+            }
+        }
+        command.present(drawable)
+        command.commit()
+    }
+}

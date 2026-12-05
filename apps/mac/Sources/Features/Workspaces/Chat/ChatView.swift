@@ -794,6 +794,9 @@ struct ChatView: View {
                 .chatScrollContent()
             }
             let transcriptScroll = scroll
+            #if DEBUG
+            .modifier(MetalChatViewportModifier(scope: presentation.reading.reference.map(AnyHashable.init)))
+            #endif
             .transcriptOpensAtEnd()
             .preserveStreamingScrollback(model.busy && !follow.pinned && !follow.settling, window: window)
             .chatDropSurface(enabled: showsDropTargets, isTargeted: $transcriptDropTargeted, receive: receive)
@@ -2396,6 +2399,9 @@ private struct TranscriptExactMeasuring<Measure: View>: View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(rows.rowsToMeasure()) { item in
                 measure(item)
+                    #if DEBUG
+                    .metalChatMeasurement()
+                    #endif
                     .fixedSize(horizontal: false, vertical: true)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
                         rows.noteMeasured(item.id, height)

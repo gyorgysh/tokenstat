@@ -10,11 +10,13 @@ struct ChatImageResource: Equatable {
 }
 private let fixturePixels: CGImage = {
     let context = CGContext(data: nil, width: 600, height: 400, bitsPerComponent: 8, bytesPerRow: 0,
-        space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
     context.setFillColor(UIColor.white.cgColor)
     context.fill(CGRect(x: 0, y: 0, width: 600, height: 400))
     context.setFillColor(UIColor.red.cgColor)
     context.fill(CGRect(x: 290, y: 190, width: 20, height: 20))
+    context.setFillColor(red: 0, green: 1, blue: 0, alpha: 1)
+    context.fill(CGRect(x: 100, y: 320, width: 20, height: 20))
     return context.makeImage()!
 }()
 struct ChatImageSurface: View {

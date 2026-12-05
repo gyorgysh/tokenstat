@@ -946,9 +946,12 @@
             $("status").textContent = "";
             labels();
             if (chart) chart.dispose();
-            chart = TokenstatChartEngine.echarts.init($("plot"), null, {
-                renderer: "svg",
-            });
+            // Large scatter plots pay for thousands of SVG nodes. Keep the
+            // alternate plot painter independent of the vector export path.
+            const denseScatter = settings.plotRenderer === "auto"
+                && spec.type === "scatter" && rows.length >= 3000;
+            const renderer = settings.plotRenderer === "canvas" || denseScatter ? "canvas" : "svg";
+            chart = TokenstatChartEngine.echarts.init($("plot"), null, { renderer });
             chart.setOption(
                 options(
                     settings.reducedMotion ??

@@ -20,6 +20,29 @@
 
 using namespace metal;
 
+[[ stitchable ]] half4 chatSendingMeter(float2 point, half4 mask, float time, float arrival, float still,
+    float gloss, float4 first, float4 second, float4 third, half4 ink1, half4 ink2, half4 ink3) {
+    float4 bars[] = {first, second, third};
+    half4 colors[] = {ink1, ink2, ink3};
+    for (int index = 0; index < 3; ++index) {
+        float4 bar = bars[index];
+        float2 local = point - bar.xy;
+        if (local.x < 0 || local.x > bar.z || local.y < 0 || local.y > bar.w) { continue; }
+        float phase = (time / 1.5 - float(index) * 0.16) * 2 * M_PI_F;
+        float level = still > 0 ? 1 : 0.28 + 0.72 * (0.5 - 0.5 * cos(phase));
+        float height = bar.w * level * arrival;
+        if (height <= 0) { return 0; }
+        float y = local.y - (bar.w - height);
+        float edge = max(0.001f, fwidth(point.y));
+        half alpha = half(mix(0.95, 0.70, saturate(y / height)));
+        half highlight = half(height > 1 ? gloss * saturate((1 - y) / edge + 0.5) : 0);
+        half4 fill = colors[index] * alpha;
+        fill = half4(half3(highlight), highlight) + fill * (1 - highlight);
+        return fill * mask.a * half(saturate(y / edge + 0.5));
+    }
+    return 0;
+}
+
 namespace tokenstat {
 
 /// Points between dots. Wide enough to read as paper, not as texture.

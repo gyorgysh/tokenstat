@@ -186,6 +186,12 @@ private struct ChartWebView: ChartRepresentable {
     }
 
     fileprivate final class RenderRequest {
+        private static let plotRenderer: String = {
+            let arguments = ProcessInfo.processInfo.arguments
+            if arguments.contains("--native-chat-rendering") { return "svg" }
+            if arguments.contains("--metal-chat-rendering") || arguments.contains("--canvas-chat-charts") { return "canvas" }
+            return "auto"
+        }()
         let inputs: RenderInputs
         let payload: String
         let revision: String
@@ -205,6 +211,7 @@ private struct ChartWebView: ChartRepresentable {
                                    + String(inputs.reduceMotion) + inputs.locale)
             paintToken = Self.digest(revision + "\u{0}0")
             let settings: [String: Any] = ["dark": inputs.dark, "reducedMotion": inputs.reduceMotion, "skipEntryAnimation": true,
+                                          "plotRenderer": Self.plotRenderer,
                                           "paintToken": paintToken, "locale": inputs.locale.replacingOccurrences(of: "_", with: "-"), "strings": ChartWords.all]
             settingsText = (try? JSONSerialization.data(withJSONObject: settings, options: [.sortedKeys]))
                 .flatMap { String(data: $0, encoding: .utf8) }

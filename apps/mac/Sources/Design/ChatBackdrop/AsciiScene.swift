@@ -7,6 +7,23 @@ struct AsciiPalette: Equatable {
     let secondary: UInt32
     let light: Bool
     let oled: Bool
+    let ramp: [UInt32]
+    let codeLow: UInt32
+    let codeHigh: UInt32
+    let codeInk: UInt32
+
+    init(bg: UInt32, accent: UInt32, secondary: UInt32, light: Bool, oled: Bool) {
+        self.bg = bg
+        self.accent = accent
+        self.secondary = secondary
+        self.light = light
+        self.oled = oled
+        ramp = [AsciiKit.mix(bg, accent, 0.35), AsciiKit.mix(bg, accent, 0.6),
+                accent, AsciiKit.mix(accent, secondary, 0.5), secondary]
+        codeLow = AsciiKit.mix(bg, accent, light ? 0.3 : 0.45)
+        codeHigh = AsciiKit.mix(bg, accent, light ? 0.85 : 1)
+        codeInk = AsciiKit.mix(bg, accent, 0.75)
+    }
 
     static func current(_ scheme: ColorScheme) -> AsciiPalette {
         let appearance = AppAppearance.shared
@@ -22,10 +39,6 @@ struct AsciiPalette: Equatable {
     }
 
     func tint(_ k: Double) -> UInt32 { AsciiKit.mix(bg, accent, k) }
-
-    var ramp: [UInt32] {
-        [tint(0.35), tint(0.6), accent, AsciiKit.mix(accent, secondary, 0.5), secondary]
-    }
 
     var glowStrength: Double { light ? 0.07 : oled ? 0.05 : 0.12 }
 }

@@ -26,6 +26,12 @@ Use an optimized build on Apple silicon. Measure from input to the first usable 
 
 Repeat each interaction at least 30 times. Include same-project and cross-project switches, long chats with mixed row heights, and streaming while reading earlier messages. Capture first usable content with Instruments and use `TranscriptProbe` for main run-loop work and chat page readiness. Readiness ends before drawing, so report it separately from visible latency. Track turns over 33 ms and investigate any over 100 ms.
 
+### Chat rendering checks
+
+In a debug build, launch with `--metal-chat-rendering --metal-chat-log` to compare the batched prose, image viewer, sending animation, and Canvas chart paths. Launch with `--native-chat-rendering` for the native comparison. Compare a cold open, a warm reopen after visiting another chat, a scrollback sweep, and an active reply while reading earlier messages.
+
+On both macOS and iPhone, check links and selection, plan updates, image open and gallery paging with zoom, chart point inspection and exports, and light and dark backgrounds. Keep the separate timings for glyph preparation, CPU frame work, and visible presentation.
+
 ## Mac appearance and custom themes
 
 Open your account settings and find **Appearance**. **Auto** follows macOS.

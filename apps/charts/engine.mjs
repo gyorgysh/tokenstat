@@ -22,7 +22,7 @@ import {
     RadarComponent,
     AriaComponent,
 } from "echarts/components";
-import { SVGRenderer } from "echarts/renderers";
+import { CanvasRenderer, SVGRenderer } from "echarts/renderers";
 echarts.use([
     BarChart,
     LineChart,
@@ -42,6 +42,7 @@ echarts.use([
     VisualMapComponent,
     RadarComponent,
     AriaComponent,
+    CanvasRenderer,
     SVGRenderer,
 ]);
 export { echarts };

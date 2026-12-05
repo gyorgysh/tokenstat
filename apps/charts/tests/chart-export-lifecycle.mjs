@@ -8,6 +8,7 @@ import { basename } from 'node:path';
 
 const runtime = new URL('../runtime/', import.meta.url);
 const example = JSON.parse(readFileSync(new URL('../examples.json', import.meta.url)))[0];
+const plotRenderer = process.env.TOKENSTAT_CHART_PLOT_RENDERER === 'canvas' ? 'canvas' : 'svg';
 const server = createServer((request, response) => {
     const file = basename(new URL(request.url, 'http://localhost').pathname);
     if (!['index.html', 'chart.js', 'chart.css', 'engine.js', 'contract.js', 'Manrope.ttf'].includes(file)) {
@@ -35,17 +36,19 @@ try {
                     await page.goto(url);
                     await page.waitForFunction(() => !!window.TokenstatChart);
                     await page.evaluate(() => document.fonts.ready);
-                    await page.evaluate(example => {
+                    await page.evaluate(({example, plotRenderer}) => {
                         window.messages = [];
                         window.chrome = {webview: {postMessage: message => messages.push(message)}};
                         window.renderChart = (title, invalid = false) => TokenstatChart.render(
                             invalid ? {...example, type: 'unknown'} : {...example, title},
                             // Omit paintToken: older callers need the same lifecycle protection.
-                            {reducedMotion: true},
+                            {reducedMotion: true, plotRenderer},
                         );
                         renderChart('Original chart');
-                    }, example);
+                    }, {example, plotRenderer});
                     await page.waitForFunction(() => TokenstatChart.inspect().valid);
+                    assert.equal(await page.evaluate(() => TokenstatChartEngine.echarts
+                        .getInstanceByDom(document.querySelector('#plot')).getZr().painter.getType()), plotRenderer);
                     if (scenario.startsWith('copy-')) {
                         await page.evaluate(() => {
                             delete window.chrome;

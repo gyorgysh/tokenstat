@@ -160,6 +160,9 @@ private enum MarkdownCache {
     static let rendered = ParsedTextCache<[AttributedString]>(limit: 600)
     static let diffs = ParsedTextCache<FileDiff>(limit: 300)
     static let segments = ParsedTextCache<[MessageSegment]>(limit: 800)
+    #if DEBUG
+    static let metalProse = ParsedTextCache<String?>(limit: 512)
+    #endif
 
     static var appearanceKey: String { AppAppearance.shared.markdownCacheKey }
 
@@ -649,6 +652,10 @@ struct MessageMarkdown: View {
     private let live: Bool
     private let liveID: String?
     @Environment(\.dynamicTypeSize) private var typeSize
+    #if DEBUG
+    @Environment(\.legibilityWeight) private var legibilityWeight
+    @Environment(\.layoutDirection) private var layoutDirection
+    #endif
 
     init(
         _ markdown: String,
@@ -672,11 +679,48 @@ struct MessageMarkdown: View {
 
     var body: some View {
         let maximum = typeSize.isAccessibilitySize ? 256 : typeSize > .large ? 1024 : 2048
+        #if DEBUG
+        if MetalChatProse.enabled, style == .chat, !live, typeSize == .large,
+           legibilityWeight != .bold, layoutDirection == .leftToRight,
+           let prose = metalProse(maximum: maximum) {
+            MetalChatProse(text: prose, selectable: selectable)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            messageContent(maximum: maximum)
+        }
+        #else
+        messageContent(maximum: maximum)
+        #endif
+    }
+
+    private func messageContent(maximum: Int) -> some View {
         MessageMarkdownContent(markdown, bodyFont: bodyFont, codeFont: codeFont, style: style,
             selectable: selectable, cacheScope: cacheScope, live: live, liveID: liveID,
             maximumCharacters: maximum)
             .id(maximum)
     }
+
+    #if DEBUG
+    private func metalProse(maximum: Int) -> String? {
+        guard !markdown.isEmpty, markdown.utf8.count <= maximum else { return nil }
+        return MarkdownCache.metalProse.value(for: markdown) {
+            guard markdown.utf8.allSatisfy({ $0 == 10 || (32...126).contains($0) }) else { return nil }
+            let blocks = MarkdownCache.blocks.value(for: markdown) {
+                var parser = MarkdownParser(markdown)
+                return parser.blocks()
+            }
+            var paragraphs: [String] = []
+            for block in blocks {
+                guard case let .paragraph(text) = block.kind else { return nil }
+                let parsed = MarkdownInline.attributed(text)
+                guard String(parsed.characters) == text,
+                      parsed.runs.allSatisfy({ $0.link == nil && ($0.inlinePresentationIntent?.isEmpty ?? true) }) else { return nil }
+                paragraphs.append(text)
+            }
+            return paragraphs.isEmpty ? nil : paragraphs.joined(separator: "\n\n")
+        }
+    }
+    #endif
 }
 
 #if os(macOS)

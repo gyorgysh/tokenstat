@@ -20,7 +20,7 @@ enum AsciiScenes {
         }
     )
 
-    private static let codeGlyphs: [Character] = Array("01{}<>/;=()#$*")
+    static let codeGlyphs: [Character] = Array("01{}<>/;=()#$*")
 
     static let dotCode = AsciiScene(
         id: "dot-code",
@@ -31,10 +31,9 @@ enum AsciiScenes {
             let wave = pow(0.5 + 0.5 * travel, 6)
             let tick = K.cellFloor(t * 0.45 + K.noise(x, y, 61) * 9)
             if K.noise(x, y, tick) < 0.012 {
-                return AsciiCell(K.pick(codeGlyphs, K.noise(x, y, tick + 1)), palette.tint(0.75), a: (palette.light ? 0.6 : 0.4) + wave * 0.35)
+                return AsciiCell(K.pick(codeGlyphs, K.noise(x, y, tick + 1)), palette.codeInk, a: (palette.light ? 0.6 : 0.4) + wave * 0.35)
             }
-            let low = palette.tint(palette.light ? 0.3 : 0.45), high = palette.tint(palette.light ? 0.85 : 1)
-            return .dot(K.mix(low, high, wave), a: (palette.light ? 0.35 : 0.16) + wave * 0.34, size: 0.3 + wave * 0.18)
+            return .dot(K.mix(palette.codeLow, palette.codeHigh, wave), a: (palette.light ? 0.35 : 0.16) + wave * 0.34, size: 0.3 + wave * 0.18)
         }
     )
 }

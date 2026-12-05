@@ -7,6 +7,7 @@ final class ImagePagerUITests: XCTestCase {
     override func setUpWithError() throws {
         continueAfterFailure = false
         XCUIDevice.shared.orientation = .portrait
+        app.launchArguments = ["--metal-chat-images", "--metal-chat-log"]
         app.launch()
         XCTAssertTrue(viewport.waitForExistence(timeout: 5))
     }
@@ -18,7 +19,7 @@ final class ImagePagerUITests: XCTestCase {
     private func assertPage(_ index: Int, file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertEqual(app.staticTexts["page"].label, "page \(index)", file: file, line: line)
     }
-    private func marker() -> CGPoint {
+    private func marker(green: Bool = false) -> CGPoint {
         let image = app.screenshot().image.cgImage!
         let w = image.width, h = image.height
         var bytes = [UInt8](repeating: 0, count: w * h * 4)
@@ -31,7 +32,9 @@ final class ImagePagerUITests: XCTestCase {
         var x = 0, y = 0, n = 0
         for row in 0..<h { for col in 0..<w {
             let i = (row * w + col) * 4
-            if bytes[i] > 230 && bytes[i + 1] < 40 && bytes[i + 2] < 40 { x += col; y += row; n += 1 }
+            let bright = green ? i + 1 : i
+            let dark = green ? i : i + 1
+            if bytes[bright] > 230 && bytes[dark] < 40 && bytes[i + 2] < 40 { x += col; y += row; n += 1 }
         } }
         XCTAssertGreaterThan(n, 8, "Image marker disappeared")
         return CGPoint(x: Double(x) / Double(max(1, n)), y: Double(y) / Double(max(1, n)))
@@ -43,6 +46,20 @@ final class ImagePagerUITests: XCTestCase {
         XCTAssertGreaterThan(zoom, 1.5)
         XCTAssertLessThan(abs(before.x - after.x), 8)
         XCTAssertLessThan(abs(before.y - after.y), 8)
+    }
+    func testImageOrientationAfterPaging() {
+        func checkOrientation() {
+            let red = marker()
+            let green = marker(green: true)
+            XCTAssertLessThan(green.x, red.x)
+            XCTAssertLessThan(green.y, red.y, "Cached image must preserve its vertical orientation")
+        }
+        checkOrientation()
+        app.buttons["Next"].tap()
+        assertPage(1)
+        app.buttons["Previous"].tap()
+        assertPage(0)
+        checkOrientation()
     }
     func testDoubleTapAnchor() {
         let before = marker()
@@ -97,7 +114,7 @@ final class ImagePagerUITests: XCTestCase {
     }
     func testReducedMotionButtonsAndGestures() {
         app.terminate()
-        app.launchArguments = ["--reduced-motion"]
+        app.launchArguments.append("--reduced-motion")
         app.launch()
         XCTAssertTrue(viewport.waitForExistence(timeout: 5))
         app.buttons["Next"].tap(); assertPage(1)
