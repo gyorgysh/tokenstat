@@ -182,6 +182,8 @@ impl Bucket {
 struct Dimension {
     keys: HashMap<String, usize>,
     buckets: Vec<Bucket>,
+    slices: usize,
+    prices_omitted: bool,
 }
 
 impl Dimension {
@@ -193,9 +195,11 @@ impl Dimension {
         if *key_bytes > MAX_KEY_BYTES {
             return None;
         }
-        let id = self.buckets.len();
+        let id = self.keys.len();
         self.keys.insert(key.to_owned(), id);
-        self.buckets.push(Bucket::default());
+        if !self.prices_omitted {
+            self.buckets.push(Bucket::default());
+        }
         Some(id)
     }
 
@@ -205,6 +209,9 @@ impl Dimension {
         group: GroupBy,
         models: &[Model],
     ) -> Option<Vec<PricedBucket>> {
+        if self.prices_omitted {
+            return None;
+        }
         let mut keys: Vec<_> = self.keys.into_iter().collect();
         if group == GroupBy::Day {
             keys.sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -370,6 +377,15 @@ impl Store {
         q: &Query,
         prices: &PriceTable,
     ) -> Result<InsightsScan, CoreError> {
+        self.insights_scan_with_budget(q, prices, MAX_PRICE_SLICES)
+    }
+
+    fn insights_scan_with_budget(
+        &self,
+        q: &Query,
+        prices: &PriceTable,
+        slice_budget: usize,
+    ) -> Result<InsightsScan, CoreError> {
         let (where_sql, args) = Self::where_clause(q);
         let sql = format!(
             "SELECT local_date, model, project, source, COALESCE(profile_id,'system'), session,
@@ -382,8 +398,9 @@ impl Store {
         let mut leaders = SessionLeaders::default();
         let mut prices_by_id = Vec::new();
         let mut total = Aggregate::default();
-        let mut harnesses: HashMap<(usize, usize), Aggregate> = HashMap::new();
+        let mut harnesses: Option<HashMap<(usize, usize), Aggregate>> = Some(HashMap::new());
         let mut slices = 0;
+        let mut omitted_report = false;
         let mut key_bytes = 0;
         while let Some(row) = rows.next()? {
             let Some(amount) = Amount::read(row)? else {
@@ -429,20 +446,50 @@ impl Store {
                 return Ok(Default::default());
             }
             for (dim, id) in dimensions.iter_mut().zip(ids) {
+                if dim.prices_omitted {
+                    continue;
+                }
                 let bucket = &mut dim.buckets[id];
                 let before = bucket.models.len();
                 if bucket.add(leaders.serial, model, &amount).is_none() {
                     return Ok(Default::default());
                 }
-                slices += bucket.models.len() - before;
+                let added = bucket.models.len() - before;
+                dim.slices += added;
+                slices += added;
             }
-            if total.add(leaders.serial, &amount).is_none()
-                || harnesses
+            if total.add(leaders.serial, &amount).is_none() {
+                return Ok(Default::default());
+            }
+            if let Some(pairs) = &mut harnesses
+                && pairs
                     .entry((ids[2], ids[3]))
                     .or_default()
                     .add(leaders.serial, &amount)
                     .is_none()
-                || slices + harnesses.len() > MAX_PRICE_SLICES
+            {
+                return Ok(Default::default());
+            }
+            while slices + harnesses.as_ref().map_or(0, HashMap::len) > slice_budget {
+                let pair_count = harnesses.as_ref().map_or(0, HashMap::len);
+                // Release the most expensive report; independent totals and
+                // manageable leaderboards can finish from the same cursor.
+                let largest = dimensions
+                    .iter_mut()
+                    .max_by_key(|dim| dim.slices)
+                    .expect("five dimensions");
+                if largest.slices >= pair_count {
+                    slices -= largest.slices;
+                    largest.slices = 0;
+                    largest.buckets = Vec::new();
+                    largest.prices_omitted = true;
+                } else {
+                    harnesses = None;
+                }
+                omitted_report = true;
+            }
+            if omitted_report
+                && dimensions.iter().map(|d| d.keys.len()).sum::<usize>() > slice_budget
             {
                 return Ok(Default::default());
             }
@@ -460,7 +507,8 @@ impl Store {
             first_date: dates.keys().min().cloned(),
             last_date: dates.keys().max().cloned(),
         };
-        let project_harnesses = project_harnesses(harnesses, &dimensions[2], &dimensions[3]);
+        let project_harnesses =
+            harnesses.and_then(|pairs| project_harnesses(pairs, &dimensions[2], &dimensions[3]));
         let mut boards: [Option<Vec<PricedBucket>>; 6] = Default::default();
         for (i, dim) in dimensions.into_iter().enumerate() {
             boards[i] = dim.finish(q.limit.map(|v| v as usize), GROUPS[i], &prices_by_id);
@@ -471,5 +519,61 @@ impl Store {
             totals: Some(totals),
             project_harnesses,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dense_dimension_falls_back_without_discarding_independent_reports() {
+        let prices = PriceTable::parse(r#"{"effective_from":"2026-01-01","models":[]}"#).unwrap();
+        let query = Query {
+            limit: Some(1),
+            ..Query::default()
+        };
+        for (model, source, project, drops_project, drops_harnesses, full_fallback) in [
+            (
+                "'model-' || (i%6)",
+                "'codex'",
+                "'p' || (i/6)",
+                true,
+                false,
+                false,
+            ),
+            (
+                "'model'",
+                "'source-' || (i%6)",
+                "'p' || (i/6)",
+                false,
+                true,
+                false,
+            ),
+            ("'model'", "'codex'", "'p' || i", true, true, true),
+        ] {
+            let store = Store::open_in_memory().unwrap();
+            store
+                .conn
+                .execute_batch(&format!(
+                    "WITH RECURSIVE seed(i) AS (
+                SELECT 0 UNION ALL SELECT i+1 FROM seed WHERE i<119
+            ) INSERT INTO event SELECT CAST(printf('%032x',i) AS BLOB),{source},1700000000000,
+                '2023-11-14',0,{model},'session',{project},1,0,0,0,i,'plan','exact',NULL FROM seed"
+                ))
+                .unwrap();
+            let scan = store
+                .insights_scan_with_budget(&query, &prices, 75)
+                .unwrap();
+            assert_eq!(scan.totals.is_none(), full_fallback);
+            assert_eq!(scan.boards[2].is_none(), drops_project);
+            assert_eq!(scan.project_harnesses.is_none(), drops_harnesses);
+            for board in [0, 1, 3, 4, 5] {
+                assert_eq!(scan.boards[board].is_none(), full_fallback);
+            }
+            if let Some(totals) = scan.totals {
+                assert_eq!(totals, store.totals(&query).unwrap());
+            }
+        }
     }
 }
