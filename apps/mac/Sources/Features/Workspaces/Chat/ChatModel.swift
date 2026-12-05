@@ -1052,24 +1052,18 @@ final class ChatModel {
         #endif
     }
 
-    func warmSidebarChats(_ entries: [(conversation: ChatConversation, folder: String)]) async {
-        #if os(macOS)
+    #if os(macOS)
+    func warmSidebarChats(_ entries: [SidebarChatEntry]) async {
         do { try await Task.sleep(for: .milliseconds(1200)) } catch { return }
-        var perFolder: [String: Int] = [:]
-        var taken = 0
         for entry in entries {
-            guard !Task.isCancelled, taken < ChatRecentMessages<ChatDisplayItem>.conversationLimit - 12 else { return }
-            let count = perFolder[entry.folder, default: 0]
-            guard count < ChatRecentMessages<ChatDisplayItem>.perFolderLimit else { continue }
-            perFolder[entry.folder] = count + 1
-            taken += 1
+            guard !Task.isCancelled else { return }
             while openingConversation || previewReads.count >= 2 {
                 do { try await Task.sleep(for: .milliseconds(60)) } catch { return }
             }
-            await warmConversationPreview(entry.conversation, in: entry.folder)
+            await warmConversationPreview(entry.conversation, in: entry.folder.id)
         }
-        #endif
     }
+    #endif
 
     private func warmRecentChats() {
         #if os(macOS)
@@ -1310,8 +1304,13 @@ final class ChatModel {
     }
 
     func adjacentConversation(_ step: Int) -> ChatConversation? {
-        let rows = folderID.map { folder in chats.filter { !isUntouched($0, in: folder) } } ?? chats
-        guard !rows.isEmpty, step == -1 || step == 1 else { return nil }
+        guard step == -1 || step == 1 else { return nil }
+        var rows: [ChatConversation] = []
+        for conversation in chats {
+            if let folderID, isUntouched(conversation, in: folderID) { continue }
+            rows.append(conversation)
+            if rows.count == ChatHistoryWindow.inlineLimit { break }
+        }
         let current = rows.firstIndex(where: { $0.id == selected?.id })
         guard let next = ChatHistoryWindow.looped(count: rows.count, current: current, step: step),
               rows.indices.contains(next) else {

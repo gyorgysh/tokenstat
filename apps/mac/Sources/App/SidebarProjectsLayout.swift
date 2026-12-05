@@ -126,6 +126,18 @@ enum SidebarProjectsLayout {
         }
     }
 
+    static func previewTargets(in recent: [SidebarChatEntry], limit: Int, perFolder: Int) -> [SidebarChatEntry] {
+        var counts: [String: Int] = [:]
+        var targets: [SidebarChatEntry] = []
+        for entry in recent {
+            guard targets.count < limit else { break }
+            guard counts[entry.folder.id, default: 0] < perFolder else { continue }
+            counts[entry.folder.id, default: 0] += 1
+            targets.append(entry)
+        }
+        return targets
+    }
+
     static let chatPageSize = 30
     static let olderAfterDays = 7
 

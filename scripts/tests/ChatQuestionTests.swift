@@ -82,6 +82,9 @@ struct ChatQuestionTests {
         }
         let unfinished = "\(fence)\n{\"question\":\"Wh"
         let abandoned = "\(fence)\n" + String(repeating: "x", count: 64 * 1024 + 1)
+        require(ChatQuestionText.endsInsideBlock(unfinished), "a partial question keeps the text row open")
+        require(!ChatQuestionText.endsInsideBlock(abandoned), "an oversized question releases the text row")
+        require(!ChatQuestionText.endsInsideBlock(glued), "completed adjacent plans release the text row")
         require(ChatQuestionText.stripping(abandoned) == abandoned, "an oversized unclosed block remains readable")
         require(ChatQuestionText.stripping(abandoned + "\n" + block) == abandoned,
                 "an abandoned block must not hide a later valid question")

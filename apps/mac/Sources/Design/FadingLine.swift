@@ -15,6 +15,8 @@ struct FadingLine: View {
     private var overflow: CGFloat { max(0, ideal - shown) }
     private var truncated: Bool { overflow > 0.5 }
 
+    private var revealDistance: CGFloat { reveal && truncated && !reduceMotion ? overflow : 0 }
+
     var body: some View {
         Text(text)
             .lineLimit(1)
@@ -25,15 +27,19 @@ struct FadingLine: View {
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { shown = $0 }
             .clipped()
             .mask { edges }
-            .task(id: reveal && truncated && !reduceMotion) {
-                guard reveal, truncated, !reduceMotion else {
-                    withAnimation(.easeOut(duration: 0.25)) { slide = 0 }
+            .task(id: revealDistance) {
+                let distance = revealDistance
+                guard distance > 0 else {
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.25)) { slide = 0 }
                     return
                 }
-                do { try await Task.sleep(for: .milliseconds(550)) } catch { return }
-                let distance = overflow + fade * 0.5
-                withAnimation(.linear(duration: min(6, max(0.6, Double(distance) / 45)))) { slide = distance }
+                if slide == 0 {
+                    do { try await Task.sleep(for: .milliseconds(550)) } catch { return }
+                }
+                let duration = min(6, max(0.25, Double(abs(distance - slide)) / 45))
+                withAnimation(.linear(duration: duration)) { slide = distance }
             }
+            .help(text)
             .accessibilityLabel(text)
     }
 
@@ -42,7 +48,7 @@ struct FadingLine: View {
         if truncated, shown > fade * 2 {
             let width = fade / shown
             let leading = slide > 0.5 ? width : 0
-            let trailing = slide >= overflow + fade * 0.5 - 0.5 ? 0 : width
+            let trailing = slide >= overflow - 0.5 ? 0 : width
             LinearGradient(
                 stops: [
                     .init(color: leading > 0 ? .clear : .black, location: 0),
@@ -53,7 +59,7 @@ struct FadingLine: View {
                 startPoint: .leading,
                 endPoint: .trailing
             )
-            .animation(.easeOut(duration: 0.2), value: slide > 0.5)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: slide > 0.5)
         } else {
             Rectangle()
         }

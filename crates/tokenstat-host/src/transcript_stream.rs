@@ -161,37 +161,45 @@ impl Streams {
     }
 
     fn codex(&mut self, value: &mut Value) -> Option<Vec<Event>> {
-        let is_message = value["item"]["type"] == "agent_message";
+        let is_message = matches!(
+            value["item"]["type"].as_str(),
+            Some("agent_message" | "message" | "text")
+        );
         if value["type"] == "item.delta" && is_message {
             let id = identity(&value["item"]["id"])?;
-            let text = value["item"]["text"].as_str()?;
+            let text = crate::transcript::codex_message_text(&value["item"])?;
+            if text.is_empty() {
+                return Some(Vec::new());
+            }
             if !self.codex.contains_key(id) && self.codex.len() >= MAX_MESSAGES {
                 return Some(Vec::new());
             }
             let first = !self.codex.contains_key(id);
             self.codex.entry(id.into()).or_default().observe(text);
-            if first && !text.is_empty() && std::mem::take(&mut self.codex_break) {
+            if first && std::mem::take(&mut self.codex_break) {
                 return Some(delta_event(&format!("\n\n{text}"), false));
             }
             return Some(delta_event(text, false));
         }
         if value["type"] == "item.completed" && is_message {
-            let text = value["item"]["text"].as_str()?.to_owned();
+            let text = crate::transcript::codex_message_text(&value["item"])?;
             let streamed = identity(&value["item"]["id"]).and_then(|id| self.codex.remove(id));
-            if crate::transcript::codex_rejection(Some(&text)).is_some() {
+            if crate::transcript::codex_rejection(Some(text)).is_some() {
                 return None;
             }
             let remainder = match &streamed {
-                Some(prefix) => prefix.remainder(&text).to_owned(),
+                Some(prefix) => Some(prefix.remainder(text).to_owned()),
                 None if !text.is_empty() && std::mem::take(&mut self.codex_break) => {
-                    format!("\n\n{text}")
+                    Some(format!("\n\n{text}"))
                 }
-                None => text.clone(),
+                None => None,
             };
             if !text.is_empty() {
                 self.codex_break = !text.ends_with('\n');
             }
-            value["item"]["text"] = Value::String(remainder);
+            if let Some(remainder) = remainder {
+                value["item"]["text"] = Value::String(remainder);
+            }
             return None;
         }
         if value["type"] == "item.started" && !is_message && value["item"]["type"] != "reasoning" {
@@ -386,6 +394,42 @@ mod tests {
             )),
             "\n\nHello 🌍!"
         );
+    }
+
+    #[test]
+    fn empty_codex_deltas_preserve_the_break_until_visible_text_arrives() {
+        for streamed in [true, false] {
+            let mut p = Parser::new("codex");
+            let mut output = String::new();
+            let mut send = |kind, id, content| {
+                output.push_str(&text(&feed(
+                    &mut p,
+                    json!({"type":kind,"item":{"type":"agent_message","id":id,"text":content}}),
+                )));
+            };
+            send("item.completed", "a", "First");
+            send("item.delta", "b", "");
+            if streamed {
+                send("item.delta", "b", "Next");
+            }
+            send("item.completed", "b", "Next paragraph.");
+            assert_eq!(output, "First\n\nNext paragraph.");
+        }
+    }
+
+    #[test]
+    fn codex_message_aliases_only_emit_the_unseen_suffix() {
+        let mut parser = Parser::new("codex");
+        let mut output = String::new();
+        for kind in ["agent_message", "message", "text"] {
+            for item in [
+                json!({"type":"item.delta","item":{"type":kind,"id":kind,"text":"Hello"}}),
+                json!({"type":"item.completed","item":{"type":kind,"id":kind,"content":"Hello 🌍"}}),
+            ] {
+                output.push_str(&text(&feed(&mut parser, item)));
+            }
+        }
+        assert_eq!(output, "Hello 🌍\n\nHello 🌍\n\nHello 🌍");
     }
 
     #[test]

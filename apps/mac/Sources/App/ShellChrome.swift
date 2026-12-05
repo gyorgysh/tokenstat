@@ -744,7 +744,6 @@ struct ChromeTabStrip: View, Equatable {
 
     var body: some View {
         action.select = select
-        let bare = tabs.map { ChromeTab(id: $0.id, label: $0.label, symbol: $0.symbol) }
         return MemoizedSizeLayout(key: sizeKey) {
             if fits {
                 OverflowSignalLayout(overflow: { fits = false }) {
@@ -753,9 +752,9 @@ struct ChromeTabStrip: View, Equatable {
             } else {
                 ViewThatFits(in: .horizontal) {
                     strip(tabs, counts: true).onAppear { fits = true }
-                    strip(bare, counts: false)
-                    primaryStrip(bare, limit: primary)
-                    primaryStrip(bare, limit: 2)
+                    strip(tabs, counts: false)
+                    primaryStrip(tabs, limit: primary)
+                    primaryStrip(tabs, limit: 2)
                     sectionMenu(tabs)
                 }
             }

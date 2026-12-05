@@ -13,8 +13,11 @@ desktop is a review build. Newest first.
 
 ### Fixed
 
+- Consecutive Codex messages keep their paragraph break when a reply starts with an empty update. A final update using the alternate content field no longer repeats text already shown.
+- On Mac, a project with a long recent chat history leaves room for other projects’ sidebar previews.
+- Compact Mac toolbar menus and VoiceOver keep section counts, and VoiceOver identifies the selected sidebar chat.
 - Plans from Codex show as a plan card instead of raw code, including in older chats.
-- On Mac, a long chat title in the sidebar fades out before the pull request and status marks instead of running under them, and scrolls into view when you hover.
+- On Mac, a long chat title in the sidebar fades out before the pull request and status marks instead of running under them, and scrolls into view when you hover, including after you resize the sidebar.
 
 ## [1.28.0] - 2026-11-29
 

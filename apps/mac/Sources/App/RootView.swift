@@ -5091,6 +5091,7 @@ private struct ChatSidebarConversationRow: View {
             }
             .buttonStyle(ControlFeedbackStyle(highlights: false, pressScale: 0.98))
             .accessibilityLabel(accessibilityTitle)
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
             HStack(spacing: 4) {
                 SidebarRowActions(name: conversation.title, visible: isHovering,
                                   canDelete: conversation.teamShare == nil && !conversation.running && !copying,
@@ -5510,16 +5511,19 @@ private struct SidebarChatPrewarm: View {
         let entries = SidebarProjectsLayout.chatEntries(
             folders: folders.filter { !$0.isRemote },
             chats: { folder in
-                chat.sidebarChats(in: folder.id).filter { !chat.isUntouched($0, in: folder.id) }
+                chat.sidebarChats(in: folder.id).filter { !chat.isUnused($0, in: folder.id) }
             },
             query: "",
             sort: .recent
         )
-        let targets = entries.prefix(60).map { (conversation: $0.conversation, folder: $0.folder.id) }
+        let targets = SidebarProjectsLayout.previewTargets(
+            in: entries, limit: ChatRecentMessages<ChatDisplayItem>.conversationLimit - 12,
+            perFolder: ChatRecentMessages<ChatDisplayItem>.perFolderLimit
+        )
         Color.clear
             .frame(width: 0, height: 0)
             .accessibilityHidden(true)
-            .task(id: targets.map { $0.folder + "/" + $0.conversation.id }) {
+            .task(id: targets.map(\.id)) {
                 await chat.warmSidebarChats(targets)
             }
     }

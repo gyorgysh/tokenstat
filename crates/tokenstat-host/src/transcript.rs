@@ -1640,10 +1640,7 @@ fn events_codex(value: &Value) -> Vec<Event> {
         let Some(item) = item else { return Vec::new() };
         return match item.get("type").and_then(Value::as_str) {
             Some("agent_message" | "message" | "text") => {
-                let text = item
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .or_else(|| item.get("content").and_then(Value::as_str));
+                let text = codex_message_text(item);
                 if let Some(error) = codex_rejection(text) {
                     event_failed(Some(&error))
                 } else {
@@ -1728,6 +1725,10 @@ fn events_codex(value: &Value) -> Vec<Event> {
         return event_failed(value.get("message").and_then(Value::as_str));
     }
     Vec::new()
+}
+
+pub(crate) fn codex_message_text(item: &Value) -> Option<&str> {
+    item["text"].as_str().or_else(|| item["content"].as_str())
 }
 
 /// Codex can surface router/approval failures as a verbose agent message
