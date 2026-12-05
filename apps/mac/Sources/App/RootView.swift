@@ -2313,9 +2313,10 @@ struct RootView: View {
 
     @ViewBuilder
     private var projectsSection: some View {
+        let projectFolders = projectsDisplay == .byRepository ? visibleProjectFolders : []
         SidebarGroupHeader(
             title: projectsDisplay == .byChat ? L10n.text("common.chats") : L10n.text("common.projects"),
-            count: projectsDisplay == .byChat ? nil : projectsSectionCount,
+            count: projectsDisplay == .byChat ? nil : projectFolders.count,
             isExpanded: expandedSidebarSections.contains("projects")
         ) { toggleSidebarSection("projects") } trailing: {
             #if os(macOS)
@@ -2388,7 +2389,7 @@ struct RootView: View {
                         chatListLimit = SidebarProjectsLayout.chatPageSize
                     }
             } else {
-                ForEach(visibleProjectFolders) { folder in
+                ForEach(projectFolders) { folder in
                     projectRow(folder)
                 }
                 .task(id: workspaces.folders.map(\.id) + [projectsSort.rawValue, showingProjectsFilter ? "filter" : "", String(describing: ObjectIdentifier(chat))]) {
@@ -2445,22 +2446,16 @@ struct RootView: View {
     }
 
     private var visibleProjectFolders: [WorkspaceFolder] {
+        let query = projectsFilter.trimmingCharacters(in: .whitespacesAndNewlines)
         let filtered = workspaces.folders.filter { folder in
-            let chats = chat.sidebarChats(in: folder.id).filter { !chat.isUntouched($0, in: folder.id) }
-            return SidebarProjectsLayout.matches(projectsFilter, folder: folder, chats: chats)
+            if SidebarProjectsLayout.matches(query, folder: folder, chats: []) { return true }
+            return chat.sidebarChats(in: folder.id).contains { conversation in
+                SidebarProjectsLayout.matches(query, conversation: conversation) && !chat.isUntouched(conversation, in: folder.id)
+            }
         }
         return SidebarProjectsLayout.orderedFolders(filtered, sort: projectsSort) { folder in
-            chat.sidebarChats(in: folder.id)
-                .map { $0.lastMessageAtMs ?? $0.updatedAtMs }
-                .max() ?? 0
+            chat.sidebarChats(in: folder.id).lazy.map { $0.lastMessageAtMs ?? $0.updatedAtMs }.max() ?? 0
         }
-    }
-
-    private var projectsSectionCount: Int {
-        if projectsDisplay == .byChat {
-            return visibleChatEntries.count
-        }
-        return visibleProjectFolders.count
     }
 
     private var visibleChatEntries: [SidebarChatEntry] {
@@ -5508,18 +5503,14 @@ private struct SidebarChatPrewarm: View {
     let folders: [WorkspaceFolder]
 
     var body: some View {
-        let entries = SidebarProjectsLayout.chatEntries(
-            folders: folders.filter { !$0.isRemote },
-            chats: { folder in
-                chat.sidebarChats(in: folder.id).filter { !chat.isUnused($0, in: folder.id) }
-            },
-            query: "",
-            sort: .recent
-        )
         let targets = SidebarProjectsLayout.previewTargets(
-            in: entries, limit: ChatRecentMessages<ChatDisplayItem>.conversationLimit - 12,
-            perFolder: ChatRecentMessages<ChatDisplayItem>.perFolderLimit
-        )
+            folders: folders.filter { !$0.isRemote },
+            limit: ChatRecentMessages<ChatDisplayItem>.conversationLimit - 12,
+            perFolder: ChatRecentMessages<ChatDisplayItem>.perFolderLimit,
+            chats: { chat.sidebarChats(in: $0.id) }
+        ) { conversation, folder in
+            !chat.isUnused(conversation, in: folder.id)
+        }
         Color.clear
             .frame(width: 0, height: 0)
             .accessibilityHidden(true)

@@ -24,15 +24,22 @@ struct WorkspacesView: View {
     var isActive: Bool = true
     var tier: String?
     @State private var ownerShowsScreen: [String: Bool] = [:]
+    @State private var lastVisibleFolderID: String?
     @Environment(\.openWindow) private var openWindow
     #endif
 
     var body: some View {
-        VStack(spacing: 0) {
+        #if os(macOS)
+        let folderID = isActive ? model.selectedID : lastVisibleFolderID
+        let folder = folderID.flatMap { id in model.folders.first { $0.id == id } }
+        #else
+        let folder = model.selected
+        #endif
+        return VStack(spacing: 0) {
             DetailChromeBar {
                 EmptyView()
             }
-            if let folder = model.selected {
+            if let folder {
                 #if os(macOS)
                 if folder.isRemote, let peer = folder.machineID, !peer.isEmpty {
                     remoteMachine(folder, peer: peer)
@@ -58,7 +65,9 @@ struct WorkspacesView: View {
                 #endif
             } else {
                 #if os(macOS)
-                if model.directoryPresentation == .loading || model.directoryPresentation == .failed {
+                if !isActive {
+                    Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if model.directoryPresentation == .loading || model.directoryPresentation == .failed {
                     WorkspaceDirectoryPlaceholder(presentation: model.directoryPresentation,
                         error: model.directoryError) { Task { await model.loadLocal() } }
                         .padding(Theme.Space.m)
@@ -73,8 +82,12 @@ struct WorkspacesView: View {
         }
         .desktopPaneBackground()
         #if os(macOS)
-        .task(id: isActive ? model.selectedID : nil) {
-            guard isActive, let id = model.selectedID else { return }
+        .onChange(of: folder?.id, initial: true) { _, selected in
+            // Retain the terminal view while chats and other destinations change the project selection.
+            if isActive { lastVisibleFolderID = selected }
+        }
+        .task(id: isActive ? folder?.id : nil) {
+            guard isActive, let id = folder?.id else { return }
             try? await Task.sleep(for: .milliseconds(350))
             guard !Task.isCancelled else { return }
             await chat.warmWorkspacePreviews(id)

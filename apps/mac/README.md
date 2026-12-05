@@ -13,6 +13,19 @@ xcodegen generate --spec apps/mac/project.yml
 
 Open `apps/mac/Tokenstat.xcodeproj` and select the Tokenstat scheme and a Mac, iPhone or iPad destination. The iPhone app embeds the paired TokenstatWatch app and its complication extension. Regenerate after changing sources or the project specification. Use a destination instead of a global `-sdk` override when building the iPhone scheme, so embedded Watch targets retain their watchOS SDK.
 
+## macOS performance goals
+
+Use an optimized build on Apple silicon. Measure from input to the first usable frame, and record local and remote chat results separately.
+
+| Interaction | p95 target |
+| --- | ---: |
+| Navigation, inspector toggle, or section switch | 100 ms to visible content |
+| Reopen a chat with a cached transcript | 100 ms to visible messages |
+| Open a chat on the local host without a cached transcript | 300 ms to visible messages |
+| Main-thread work during navigation, scrolling, and streaming | 16.7 ms per run-loop turn |
+
+Repeat each interaction at least 30 times. Include same-project and cross-project switches, long chats with mixed row heights, and streaming while reading earlier messages. Capture first usable content with Instruments and use `TranscriptProbe` for main run-loop work and chat page readiness. Readiness ends before drawing, so report it separately from visible latency. Track turns over 33 ms and investigate any over 100 ms.
+
 ## Mac appearance and custom themes
 
 Open your account settings and find **Appearance**. **Auto** follows macOS.

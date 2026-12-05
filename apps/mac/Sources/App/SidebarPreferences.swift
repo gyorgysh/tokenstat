@@ -38,7 +38,9 @@ final class SidebarPreferences {
     }
 
     func rememberExpansion(_ key: String, expanded: Bool) {
-        defaults.set(expanded, forKey: expansionPrefix + key)
+        let storageKey = expansionPrefix + key
+        guard defaults.object(forKey: storageKey) as? Bool != expanded else { return }
+        defaults.set(expanded, forKey: storageKey)
     }
 
     var sectionOrder: [String] {

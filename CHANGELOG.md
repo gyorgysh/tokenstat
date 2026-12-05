@@ -10,9 +10,12 @@ desktop is a review build. Newest first.
 ### Changed
 
 - On Mac, chats in the sidebar are prepared after launch, so they open at once and without a loading placeholder.
+- On Mac, switching chats leaves hidden workspace views on their last visible project. Sidebar warming and transcript loading do less work before the newest messages are visible.
 
 ### Fixed
 
+- On iPhone and iPad, older messages keep their place while a reply is streaming or more history loads.
+- Antigravity chats show when background tasks keep a turn open. A stalled wait ends with a retry message, and a final result clears Working even if the CLI lingers.
 - Consecutive Codex messages keep their paragraph break when a reply starts with an empty update. A final update using the alternate content field no longer repeats text already shown.
 - On Mac, a project with a long recent chat history leaves room for other projects’ sidebar previews.
 - Compact Mac toolbar menus and VoiceOver keep section counts, and VoiceOver identifies the selected sidebar chat.

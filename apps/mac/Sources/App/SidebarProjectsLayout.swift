@@ -82,12 +82,10 @@ enum SidebarProjectsLayout {
                 $0.name.localizedStandardCompare($1.name) == .orderedAscending
             }
         case .recent:
-            return folders.sorted {
-                let left = activity($0)
-                let right = activity($1)
-                if left != right { return left > right }
-                return $0.name.localizedStandardCompare($1.name) == .orderedAscending
-            }
+            return folders.map { (folder: $0, activity: activity($0)) }.sorted {
+                if $0.activity != $1.activity { return $0.activity > $1.activity }
+                return $0.folder.name.localizedStandardCompare($1.folder.name) == .orderedAscending
+            }.map(\.folder)
         }
     }
 
@@ -110,13 +108,7 @@ enum SidebarProjectsLayout {
         }
         switch sort {
         case .manual, .recent:
-            let keyed = entries.map { (entry: $0, running: $0.conversation.running, activity: $0.activityMs) }
-            return keyed.sorted {
-                if $0.running != $1.running { return $0.running && !$1.running }
-                if $0.activity != $1.activity { return $0.activity > $1.activity }
-                return $0.entry.conversation.title.localizedStandardCompare($1.entry.conversation.title)
-                    == .orderedAscending
-            }.map(\.entry)
+            return entries.sorted(by: isMoreRecent)
         case .name:
             return entries.sorted {
                 let title = $0.conversation.title.localizedStandardCompare($1.conversation.title)
@@ -126,16 +118,34 @@ enum SidebarProjectsLayout {
         }
     }
 
-    static func previewTargets(in recent: [SidebarChatEntry], limit: Int, perFolder: Int) -> [SidebarChatEntry] {
-        var counts: [String: Int] = [:]
-        var targets: [SidebarChatEntry] = []
-        for entry in recent {
-            guard targets.count < limit else { break }
-            guard counts[entry.folder.id, default: 0] < perFolder else { continue }
-            counts[entry.folder.id, default: 0] += 1
-            targets.append(entry)
+    private static func isMoreRecent(_ lhs: SidebarChatEntry, _ rhs: SidebarChatEntry) -> Bool {
+        if lhs.conversation.running != rhs.conversation.running { return lhs.conversation.running }
+        if lhs.activityMs != rhs.activityMs { return lhs.activityMs > rhs.activityMs }
+        return lhs.conversation.title.localizedStandardCompare(rhs.conversation.title) == .orderedAscending
+    }
+
+    static func previewTargets(
+        folders: [WorkspaceFolder], limit: Int, perFolder: Int,
+        chats: (WorkspaceFolder) -> [ChatConversation],
+        eligible: (ChatConversation, WorkspaceFolder) -> Bool
+    ) -> [SidebarChatEntry] {
+        guard limit > 0, perFolder > 0 else { return [] }
+        let cap = min(perFolder, limit)
+        var candidates: [SidebarChatEntry] = []
+        for folder in folders {
+            var latest: [SidebarChatEntry] = []
+            latest.reserveCapacity(cap)
+            for conversation in chats(folder) {
+                let entry = SidebarChatEntry(folder: folder, conversation: conversation)
+                if latest.count == cap, let last = latest.last, !isMoreRecent(entry, last) { continue }
+                guard eligible(conversation, folder) else { continue }
+                let index = latest.firstIndex { isMoreRecent(entry, $0) } ?? latest.endIndex
+                if latest.count == cap { latest.removeLast() }
+                latest.insert(entry, at: index)
+            }
+            candidates.append(contentsOf: latest)
         }
-        return targets
+        return Array(candidates.sorted(by: isMoreRecent).prefix(limit))
     }
 
     static let chatPageSize = 30

@@ -975,7 +975,7 @@ final class ChatModel {
                   !(folderID == folder && selected?.id == conversation.id) else { return }
             recentMessages.store(rows, for: key, speculative: true) { $0.estimatedBytes }
             DiagnosticsLog.note("chat preview prepared source=hover rows=\(rows.count) held=\(recentMessages.contains(key))")
-            Self.warmMarkdown(recentMessages.peek(key))
+            Self.warmPreviewMarkdown(recentMessages.peek(key))
         } catch { }
         #endif
     }
@@ -1031,7 +1031,7 @@ final class ChatModel {
                     if recentMessages.contains(key) || (folderID == folder && selected?.id == chat.id) { continue }
                     recentMessages.store(rows, for: key, speculative: true) { $0.estimatedBytes }
                     DiagnosticsLog.note("chat preview prepared source=workspace rows=\(rows.count) held=\(recentMessages.contains(key))")
-                    Self.warmMarkdown(recentMessages.peek(key))
+                    Self.warmPreviewMarkdown(recentMessages.peek(key))
                 } catch {
                     continue
                 }
@@ -1127,7 +1127,7 @@ final class ChatModel {
                           self.previewCacheEpoch == epoch else { continue }
                     self.recentMessages.store(rows, for: key, speculative: true) { $0.estimatedBytes }
                     DiagnosticsLog.note("chat preview prepared source=recent rows=\(rows.count) held=\(self.recentMessages.contains(key))")
-                    Self.warmMarkdown(self.recentMessages.peek(key))
+                    Self.warmPreviewMarkdown(self.recentMessages.peek(key))
                 } catch {
                     continue
                 }
@@ -3908,8 +3908,12 @@ final class ChatModel {
         Self.warmMarkdown(displayItems)
     }
 
-    private static func warmMarkdown(_ items: [ChatDisplayItem]) {
-        MarkdownText.warm(items.compactMap { item in
+    private static func warmPreviewMarkdown(_ items: [ChatDisplayItem]) {
+        warmMarkdown(items.suffix(TranscriptSlice.measuredTail))
+    }
+
+    private static func warmMarkdown(_ items: some BidirectionalCollection<ChatDisplayItem>) {
+        MarkdownText.warm(items.reversed().compactMap { item in
             switch item.kind {
             case let .user(text): text
             case let .assistant(text, _): text
