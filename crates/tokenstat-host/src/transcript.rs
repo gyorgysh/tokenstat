@@ -8,6 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -124,6 +125,56 @@ enum Piece {
     Block(String),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AgyStop {
+    Finished,
+    BackgroundStalled,
+}
+
+#[derive(Default)]
+struct AgyRun {
+    waiting: Option<Instant>,
+    result: Option<(Instant, bool)>,
+}
+
+impl AgyRun {
+    fn observe(&mut self, value: &Value, now: Instant) {
+        match value["event"].as_str() {
+            Some("result") => {
+                self.waiting = None;
+                self.result = Some((now, agy_result_succeeded(value)));
+            }
+            Some("step_update") if self.waiting.is_some() && value["step_update"].is_object() => {
+                self.waiting = Some(now);
+            }
+            _ => {}
+        }
+    }
+
+    fn stop(&self, now: Instant) -> Option<AgyStop> {
+        // Give a finished CLI time to close, and only time out a live turn
+        // after Antigravity says its root is idle and progress then goes quiet.
+        if let Some((finished, _)) = self.result {
+            return (now.duration_since(finished) >= Duration::from_secs(3))
+                .then_some(AgyStop::Finished);
+        }
+        self.waiting
+            .filter(|since| now.duration_since(*since) >= Duration::from_secs(120))
+            .map(|_| AgyStop::BackgroundStalled)
+    }
+}
+
+fn agy_waiting_tasks(line: &str) -> Option<u32> {
+    let (_, rest) = line.split_once("root agent idle; waiting up to ")?;
+    let (duration, tasks) = rest
+        .strip_suffix(" background task(s)")?
+        .split_once(" for ")?;
+    if !duration.starts_with(|value: char| value.is_ascii_digit()) {
+        return None;
+    }
+    tasks.parse().ok().filter(|&count| count > 0)
+}
+
 /// Incremental NDJSON (or plain) renderer for one backend.
 pub struct Parser {
     backend: String,
@@ -144,6 +195,7 @@ pub struct Parser {
     muse_tasks: HashMap<String, String>,
     muse_calls: HashMap<String, String>,
     muse_auth: MuseAuthState,
+    agy: AgyRun,
     limit: Option<crate::provider_limit::Limit>,
     context: Option<crate::chat_cache::Reading>,
     reset_hint: Option<i64>,
@@ -176,6 +228,7 @@ impl Parser {
             muse_tasks: HashMap::new(),
             muse_calls: HashMap::new(),
             muse_auth: MuseAuthState::Startup,
+            agy: AgyRun::default(),
             limit: None,
             context: None,
             reset_hint: None,
@@ -186,6 +239,14 @@ impl Parser {
             images: Default::default(),
             collect_images: true,
         }
+    }
+
+    pub(crate) fn agy_stop(&self, now: Instant) -> Option<AgyStop> {
+        self.agy.stop(now)
+    }
+
+    pub(crate) fn agy_succeeded(&self) -> Option<bool> {
+        self.agy.result.map(|(_, ok)| ok)
     }
 
     pub(crate) fn take_inspection(&mut self) -> Option<crate::chat_inspection::Snapshot> {
@@ -446,6 +507,11 @@ impl Parser {
             MuseAuthLine::Pass => {}
         }
         if !cleaned.starts_with('{') {
+            if self.backend == "agy" && agy_waiting_tasks(&cleaned).is_some() {
+                return Some(Piece::Block(
+                    "Antigravity is waiting for background tasks.".into(),
+                ));
+            }
             if self.is_json_backend() && cleaned.contains("\"type\":") {
                 return None;
             }
@@ -494,6 +560,15 @@ impl Parser {
             MuseAuthLine::Pass => {}
         }
         if !cleaned.starts_with('{') {
+            if self.backend == "agy" && agy_waiting_tasks(&cleaned).is_some() {
+                if self.agy.waiting.is_some() || self.agy.result.is_some() {
+                    return Vec::new();
+                }
+                self.agy.waiting = Some(Instant::now());
+                return self.take_events(vec![Event::Thinking {
+                    delta: "Antigravity is waiting for background tasks.".into(),
+                }]);
+            }
             let events = if self.is_json_backend() && cleaned.contains("\"type\":") {
                 Vec::new()
             } else if let Some(text) = cli_refusal_text(&self.backend, &cleaned) {
@@ -508,6 +583,9 @@ impl Parser {
         let Ok(mut value) = serde_json::from_str(&cleaned) else {
             return Vec::new();
         };
+        if self.backend == "agy" {
+            self.agy.observe(&value, Instant::now());
+        }
         let now = crate::chat::now_ms();
         if let Some(reset) = crate::provider_limit::reset_hint(&self.backend, &value, now) {
             self.reset_hint = Some(reset);
@@ -2226,6 +2304,18 @@ fn events_opencode(value: &Value) -> Vec<Event> {
     events
 }
 
+fn agy_result_succeeded(value: &Value) -> bool {
+    let result = value.get("result").unwrap_or(value);
+    result["status"].as_str().map_or_else(
+        || result["error"].is_null(),
+        |status| {
+            ["success", "ok", "done", "completed"]
+                .iter()
+                .any(|ok| status.eq_ignore_ascii_case(ok))
+        },
+    )
+}
+
 fn events_agy(value: &Value) -> Vec<Event> {
     match value.get("event").and_then(Value::as_str) {
         Some("init") => value
@@ -2246,6 +2336,15 @@ fn events_agy(value: &Value) -> Vec<Event> {
                 }
                 Some("tool") => {
                     let id = item_id(step);
+                    let id = match (
+                        step["step_index"].as_u64(),
+                        step["conversation_id"].as_str(),
+                    ) {
+                        (Some(index), Some(conversation)) if id == "tool" => {
+                            format!("{conversation}:{index}")
+                        }
+                        _ => id,
+                    };
                     let state = step
                         .get("state")
                         .and_then(Value::as_str)
@@ -2283,7 +2382,7 @@ fn events_agy(value: &Value) -> Vec<Event> {
                 .get("status")
                 .and_then(Value::as_str)
                 .unwrap_or("done");
-            if status.eq_ignore_ascii_case("error") {
+            if !agy_result_succeeded(value) {
                 event_failed(
                     result
                         .get("error")
@@ -2641,11 +2740,10 @@ fn render_agy(value: &serde_json::Value) -> Option<Piece> {
             }
         }
         "result" => {
-            let result = value.get("result")?;
-            let status = result.get("status").and_then(|v| v.as_str()).unwrap_or("");
-            if !status.eq_ignore_ascii_case("ERROR") && !status.eq_ignore_ascii_case("error") {
+            if agy_result_succeeded(value) {
                 return None;
             }
+            let result = value.get("result").unwrap_or(value);
             let err = result
                 .get("error")
                 .and_then(|v| v.as_str())
@@ -5136,6 +5234,64 @@ mod tests {
         let raw = "{\"event\":\"result\",\"result\":{\"status\":\"ERROR\",\"error\":\"invalid model selection\"}}\n";
         let out = feed("agy", raw);
         assert!(out.contains("invalid model selection"), "{out}");
+    }
+
+    #[test]
+    fn agy_idle_waits_for_real_progress_and_final_result_replaces_the_wait() {
+        let mut parser = Parser::new("agy");
+        let idle = b"root agent idle; waiting up to 24h0m0s for 1 background task(s)\n";
+        assert!(matches!(
+            parser.push_events(idle).as_slice(),
+            [Event::Thinking { .. }]
+        ));
+        assert!(parser.push_events(idle).is_empty());
+        let since = parser.agy.waiting.unwrap();
+        assert_eq!(parser.agy_stop(since + Duration::from_secs(119)), None);
+        assert_eq!(
+            parser.agy_stop(since + Duration::from_secs(120)),
+            Some(AgyStop::BackgroundStalled)
+        );
+
+        let progress_at = since + Duration::from_secs(110);
+        parser.agy.observe(
+            &json!({"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"Still working"}}),
+            progress_at,
+        );
+        assert_eq!(parser.agy_stop(since + Duration::from_secs(120)), None);
+        let result_at = since + Duration::from_secs(125);
+        parser.agy.observe(
+            &json!({"event":"result","result":{"status":"SUCCESS"}}),
+            result_at,
+        );
+        assert_eq!(parser.agy_succeeded(), Some(true));
+        assert_eq!(parser.agy_stop(result_at + Duration::from_secs(2)), None);
+        assert_eq!(
+            parser.agy_stop(result_at + Duration::from_secs(3)),
+            Some(AgyStop::Finished)
+        );
+    }
+
+    #[test]
+    fn agy_separates_tool_rows_by_conversation_and_reports_cancellation() {
+        let mut parser = Parser::new("agy");
+        for (conversation, state) in [("root", "ACTIVE"), ("child", "ACTIVE"), ("root", "DONE")] {
+            let line = json!({"event":"step_update","step_update":{"step_type":"tool",
+                "state":state,"step_index":3,"conversation_id":conversation}});
+            let events = parser.push_events(format!("{line}\n").as_bytes());
+            let expected = format!("{conversation}:3");
+            assert!(events.iter().any(|event| match event {
+                Event::ToolStart { call_id, .. } | Event::ToolEnd { call_id, .. } =>
+                    *call_id == expected,
+                _ => false,
+            }));
+        }
+        let events = parser.push_events(b"{\"event\":\"result\",\"result\":{\"status\":\"CANCELLED\",\"error\":\"Interrupted\"}}\n");
+        assert_eq!(parser.agy_succeeded(), Some(false));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::Failed { text } if text == "Interrupted"))
+        );
     }
 
     #[test]

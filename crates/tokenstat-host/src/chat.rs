@@ -4784,6 +4784,7 @@ impl Store {
         let mut eof_at: Option<Instant> = None;
         let mut assistant_text = String::new();
         let mut muse_sign_in_required = false;
+        let mut agy_stop = None;
         let mut questions = crate::chat_question::Scanner::default();
         let mut plans = crate::chat_plan::Scanner::default();
         let deadline = self.get(id).ok().and_then(|chat| {
@@ -4867,6 +4868,14 @@ impl Store {
                 && deadline.is_some_and(|when| Instant::now() >= when)
             {
                 let _ = self.stop_pty(id, pty);
+            } else if agy_stop.is_none()
+                && status
+                    .as_ref()
+                    .is_ok_and(|info| info.alive && offset >= info.total_bytes)
+                && let Some(reason) = parser.agy_stop(Instant::now())
+                && self.stop_pty(id, pty).is_ok()
+            {
+                agy_stop = Some(reason);
             }
             match status {
                 Err(_) => break,
@@ -4970,7 +4979,12 @@ impl Store {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(id);
+        let agy_result = parser.agy_succeeded();
+        let agy_finished = agy_stop.is_some() && agy_result == Some(true) && !stopped;
         let limit = parser.take_limit().or_else(|| {
+            if agy_finished {
+                return None;
+            }
             crate::provider_limit::from_exit(
                 backend,
                 exit,
@@ -4986,8 +5000,19 @@ impl Store {
         {
             let _ = self.router_observe(id, activity_revision, limit);
         }
-        let status = if muse_sign_in_required || (limited && !stopped) {
+        let agy_stalled =
+            agy_stop == Some(crate::transcript::AgyStop::BackgroundStalled) && agy_result.is_none();
+        if agy_stalled && !stopped {
+            self.record_events(id, backend, vec![Event::Failed {
+                text: "Antigravity's background tasks stopped reporting progress. Send a message to retry in this chat.".into(),
+            }]);
+        }
+        let status = if muse_sign_in_required
+            || (!stopped && (limited || agy_stalled || agy_result == Some(false)))
+        {
             "error"
+        } else if agy_finished {
+            "ok"
         } else {
             turn_status(exit, stopped)
         };
@@ -5010,7 +5035,7 @@ impl Store {
             backend,
             vec![Event::Done {
                 status: status.into(),
-                exit_code: exit,
+                exit_code: exit.filter(|_| !agy_finished),
             }],
         );
         let _ = self.mark_last_message(id, now_ms(), "agent");
@@ -12875,6 +12900,71 @@ mod tests {
         let visible = serde_json::to_string(&events).unwrap();
         assert!(!visible.contains("auth.meta.com"));
         assert!(!visible.contains("TEST-CODE"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_final_result_retires_a_lingering_chat_process() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::at(root.path().join("chat")));
+        let id = "agy-finished";
+        conversation_for_receipts(&store, id);
+        store
+            .update(
+                id,
+                Update {
+                    backend: Some("agy".into()),
+                    ..Update::default()
+                },
+            )
+            .unwrap();
+        store.set_running(id, true).unwrap();
+        let process = tokenstat_pty::manager().spawn(&tokenstat_pty::Spawn {
+            command: "/bin/sh".into(),
+            args: vec!["-c".into(), concat!(
+                "printf '%s\\n' 'root agent idle; waiting up to 24h0m0s for 1 background task(s)' ",
+                "'{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"agent_response\",\"text_delta\":\"Finished\"}}' ",
+                "'{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\"}}'; exec /bin/sleep 15"
+            ).into()],
+            cwd: root.path().into(),
+            workspace_id: None,
+            hidden: true,
+            rows: 24,
+            cols: 120,
+            no_color: true,
+            dark: None,
+            environment: Vec::new(),
+        }).unwrap();
+        store
+            .active
+            .lock()
+            .unwrap()
+            .insert(id.into(), process.id.clone());
+        crate::presence::claim(id, "test");
+        let started = Instant::now();
+        Arc::clone(&store).drain(
+            id,
+            &crate::chat_inspection::Launch {
+                backend: "agy".into(),
+                requested_model: None,
+                revision: 0,
+                maintenance: false,
+            },
+            &process.id,
+            &root.path().join("raw.ndjson"),
+            &root.path().join("output"),
+            None,
+        );
+        crate::presence::release(id, "test");
+        store
+            .finish_turn(id, &process.id, None, || {}, || {})
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(!store.get(id).unwrap().running);
+        let (events, _) = store.events(id, 0).unwrap();
+        assert_eq!(events[0]["event"]["kind"], "thinking");
+        assert_eq!(events[1]["event"]["delta"], "Finished");
+        assert_eq!(events.last().unwrap()["event"]["status"], "ok");
     }
 
     #[cfg(unix)]

@@ -14,7 +14,11 @@ pub struct Limit {
 }
 
 pub fn from_record(provider: &str, value: &Value, now: i64) -> Option<Limit> {
-    let kind = value.get("type")?.as_str()?;
+    let kind = if provider == "agy" {
+        value["event"].as_str().or_else(|| value["type"].as_str())?
+    } else {
+        value["type"].as_str()?
+    };
     let error = match (provider, kind) {
         ("codex", "turn.failed") => value.get("error")?,
         ("codex" | "grok" | "claude" | "cursor", "error") => value.get("error").unwrap_or(value),
@@ -219,7 +223,7 @@ mod tests {
     #[test]
     fn agy_quota_refusal_is_a_usage_limit_with_its_reset() {
         let now = 1_795_442_429_000;
-        let record = json!({"type":"result","result":{"status":"ERROR",
+        let record = json!({"event":"result","result":{"status":"ERROR",
             "error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4h49m51s."}});
         let limit = from_record("agy", &record, now).unwrap();
         assert_eq!(limit.kind, "usage");
