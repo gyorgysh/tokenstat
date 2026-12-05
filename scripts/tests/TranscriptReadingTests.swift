@@ -184,6 +184,16 @@ struct ChatTimelineEvent {
             }) { _, _ in }
         assert(converged == .restored && settledChecks == 1,
                "Converged geometry must finish without waiting for another stamp")
+        var measuredOrder: [String] = []
+        let published = await TranscriptReading.restore(deep, reference: reference,
+            model: model, follow: follow, waitForMeasurement: {
+                measuredOrder.append("geometry")
+            }, correct: { _, _ in
+                measuredOrder.append("correction")
+                return .settled
+            }) { _, _ in measuredOrder.append("place") }
+        assert(published == .restored && measuredOrder == ["place", "geometry", "correction"],
+               "The initial placement must precede waiting for measured geometry")
         let unmeasured = await TranscriptReading.restore(deep, reference: reference,
             model: model, follow: follow, correct: { _, _ in .unavailable }) { _, _ in }
         assert(unmeasured == .unmeasured && !follow.settling,

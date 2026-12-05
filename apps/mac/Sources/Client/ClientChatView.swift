@@ -2608,6 +2608,7 @@ struct ClientChatThread: View {
         let generation = model.selectionGeneration
         let ticket = settleTaskID
         var lastFrameStamp = readingFrames.stamp
+        var lastMeasurementWake = lastFrameStamp
         return await TranscriptReading.restore(mark, reference: reference, model: model, follow: follow,
             isCurrent: {
                 generation == model.selectionGeneration && reference == model.currentReference
@@ -2615,6 +2616,10 @@ struct ClientChatThread: View {
                     && ticket == settleTaskID
                     && model.viewportContinuity.owns(generation: generation, owner: presenceOwner)
                     && model.viewportContinuity.mark(generation: generation) == mark
+            },
+            waitForMeasurement: {
+                await readingFrames.waitForChange(after: lastMeasurementWake)
+                lastMeasurementWake = readingFrames.stamp
             },
             correct: { id, mark in
                 guard isActive, follow.active, !Task.isCancelled,
@@ -3086,6 +3091,7 @@ private final class ClientTranscriptReadingFrames {
     var stamp: UInt64 = 0
     var captureReady = false
     var captureID = UUID()
+    private var measurementWaiters: [UUID: AsyncStream<Void>.Continuation] = [:]
     func cancelCapture() {
         captureReady = false
         captureID = UUID()
@@ -3094,6 +3100,25 @@ private final class ClientTranscriptReadingFrames {
         frames = geometry.frames
         globalFrame = geometry.globalFrame
         stamp &+= 1
+        for waiter in measurementWaiters.values { waiter.finish() }
+    }
+
+    func waitForChange(after previous: UInt64) async {
+        guard previous == stamp, !Task.isCancelled else { return }
+        let id = UUID()
+        let (stream, continuation) = AsyncStream<Void>.makeStream()
+        measurementWaiters[id] = continuation
+        let timeout = Task {
+            do { try await Task.sleep(for: .milliseconds(50)) }
+            catch { return }
+            continuation.finish()
+        }
+        defer {
+            timeout.cancel()
+            measurementWaiters.removeValue(forKey: id)
+        }
+        var iterator = stream.makeAsyncIterator()
+        _ = await iterator.next()
     }
 }
 

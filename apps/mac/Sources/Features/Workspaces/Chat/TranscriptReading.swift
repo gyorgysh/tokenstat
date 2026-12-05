@@ -49,6 +49,7 @@ enum TranscriptReading {
     static func restore(_ mark: ChatReadingMark, reference: WorkReference, model: ChatModel,
                         follow: TranscriptFollowState,
                         isCurrent: () -> Bool = { true },
+                        waitForMeasurement: (() async -> Void)? = nil,
                         correct: ((String, ChatReadingMark) -> MeasuredPlacement)? = nil,
                         place: (String, UnitPoint) -> Void) async -> Restoration {
         let generation = model.selectionGeneration
@@ -65,8 +66,17 @@ enum TranscriptReading {
         var placements = 0
         var measurements = 0
         var fetched = 0
-        for _ in 0..<frames {
-            try? await Task.sleep(for: frame)
+        var geometryWakes = corrections + 1
+        // A measured viewport is already attached. Issue its first placement
+        // immediately, then let new geometry advance the early corrections.
+        let attempts = frames + (waitForMeasurement == nil ? 0 : 1)
+        for attempt in 0..<attempts {
+            if placements > 0, geometryWakes > 0, let waitForMeasurement {
+                geometryWakes -= 1
+                await waitForMeasurement()
+            } else if attempt > 0 || waitForMeasurement == nil {
+                try? await Task.sleep(for: frame)
+            }
             guard model.currentReference == reference,
                   model.selectionGeneration == generation, isCurrent() else { return .interrupted }
             if Task.isCancelled {
