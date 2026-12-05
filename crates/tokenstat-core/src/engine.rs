@@ -128,6 +128,34 @@ impl Engine {
             query.limit = None;
         }
         let buckets = self.store.report(group, &query)?;
+        if group == GroupBy::Model {
+            // These buckets already have the counters a model-by-model split
+            // would read from the same rows.
+            return Ok(buckets
+                .into_iter()
+                .map(|bucket| {
+                    let model = display_usage_model_id(&bucket.key);
+                    let value = EquivalentValue::price(prices, &model, &bucket.counters);
+                    let estimated = value.is_some() && prices.is_estimate(&model);
+                    let local = prices.is_local(&model);
+                    let unpriced_models = if value.is_none() {
+                        vec![model]
+                    } else {
+                        Vec::new()
+                    };
+                    PricedBucket {
+                        key: bucket.key,
+                        counters: bucket.counters,
+                        events: bucket.events,
+                        sessions: bucket.sessions,
+                        value: value.unwrap_or_default(),
+                        estimated,
+                        unpriced_models,
+                        local,
+                    }
+                })
+                .collect());
+        }
         let split = self.store.report_by_model(group, q)?;
 
         let mut value_by_key: HashMap<&str, (i64, bool, Vec<String>)> = HashMap::new();
@@ -351,6 +379,49 @@ mod tests {
             billing: BillingMode::Plan,
             confidence: Confidence::Exact,
         }
+    }
+
+    #[test]
+    fn priced_model_report_preserves_pricing_and_the_group_limit() {
+        let mut e = engine();
+        e.store_mut()
+            .insert_events(
+                &[
+                    ev("a", "claude-opus-4-5", "s1"),
+                    ev("b", "claude-opus-4-5", "s1"),
+                    ev("c", "default", "s2"),
+                    ev("d", "totally-unknown-model", "s3"),
+                    ev("e", "local:fixture", "s4"),
+                ],
+                &jiff::tz::TimeZone::UTC,
+            )
+            .unwrap();
+        let prices = PriceTable::parse(PRICES).unwrap();
+        let query = Query::default();
+        let rows = e.priced_report(GroupBy::Model, &query, &prices).unwrap();
+        assert_eq!(rows.len(), 4);
+        let row = |key: &str| rows.iter().find(|row| row.key == key).unwrap();
+
+        let known = row("claude-opus-4-5");
+        assert_eq!((known.events, known.sessions), (2, 1));
+        assert_eq!(known.value.micros(), 60_000_000);
+        assert!(known.is_complete() && !known.estimated && !known.local);
+        let router = row("default");
+        assert!(router.estimated && router.is_complete() && router.value.micros() > 0);
+        let unknown = row("totally-unknown-model");
+        assert_eq!(unknown.unpriced_models, ["totally-unknown-model"]);
+        assert_eq!(unknown.value.micros(), 0);
+        let local = row("local:fixture");
+        assert!(local.local && local.is_complete());
+        assert_eq!(local.value.micros(), 0);
+
+        let limited = Query {
+            limit: Some(1),
+            ..query
+        };
+        let rows = e.priced_report(GroupBy::Model, &limited, &prices).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key, "claude-opus-4-5");
     }
 
     #[test]
