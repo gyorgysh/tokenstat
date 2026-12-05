@@ -5,6 +5,7 @@
 // Use --first-match N or --second-match N for duplicate titles, numbered top to bottom.
 // Use two idle chats with visibly different transcripts. Keep the chat sidebar visible,
 // the right inspector closed, the composer compact, and the window size fixed.
+// Pass --input mouse to exercise real pointer clicks on the two controls in the foreground window.
 // Grant Accessibility and Screen Recording to the terminal running the benchmark.
 
 import AppKit
@@ -13,7 +14,7 @@ import CoreMedia
 import CoreVideo
 import ScreenCaptureKit
 
-private let usage = "benchmark-mac-chat-switch PID COUNT 'First QA chat title or prefix' 'Second QA chat title or prefix' [--first-match N] [--second-match N]"
+private let usage = "benchmark-mac-chat-switch PID COUNT 'First QA chat title or prefix' 'Second QA chat title or prefix' [--first-match N] [--second-match N] [--input ax|mouse]"
 
 private struct BenchmarkError: LocalizedError {
     let errorDescription: String?
@@ -73,6 +74,13 @@ private func axFrame(_ element: AXUIElement) -> CGRect? {
     return CGRect(origin: origin, size: dimensions)
 }
 
+private enum BenchmarkInput: String {
+    case ax, mouse
+
+    var eventName: String { self == .ax ? "AXPress" : "mouse down" }
+    var durationLabel: String { self == .ax ? "AXPress roundtrip" : "mouse down/up dispatch" }
+}
+
 private struct ChatButtons {
     struct Press {
         let start: Double
@@ -81,9 +89,11 @@ private struct ChatButtons {
 
     let window: AXUIElement
     let selectors: [ChatSelector]
+    let input: BenchmarkInput
     private(set) var elements: [AXUIElement]
 
-    init(window: AXUIElement, selectors: [ChatSelector]) throws {
+    init(window: AXUIElement, selectors: [ChatSelector], input: BenchmarkInput) throws {
+        self.input = input
         self.window = window
         self.selectors = selectors
         self.elements = try Self.resolve(in: window, selectors: selectors)
@@ -126,6 +136,7 @@ private struct ChatButtons {
         if !labels.contains(where: { $0.hasPrefix(selectors[index].title) }) {
             elements = try Self.resolve(in: window, selectors: selectors)
         }
+        if input == .mouse { return try click(elements[index]) }
         let start = hostTime()
         let result = AXUIElementPerformAction(elements[index], kAXPressAction as CFString)
         let roundTrip = (hostTime() - start) * 1_000
@@ -134,6 +145,34 @@ private struct ChatButtons {
         }
         return Press(start: start, roundTripMilliseconds: roundTrip)
     }
+    private func click(_ control: AXUIElement) throws -> Press {
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(control, &pid) == .success,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+              let frame = axFrame(control) else { throw BenchmarkError("The test control needs a foreground window.") }
+        let point = CGPoint(x: frame.midX, y: frame.midY)
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hit) == .success
+        else { throw BenchmarkError("No accessible control at the requested point.") }
+        for _ in 0..<16 {
+            guard let item = hit, !CFEqual(item, control) else { break }
+            guard let parent = axValue(item, kAXParentAttribute), CFGetTypeID(parent) == AXUIElementGetTypeID()
+            else { break }
+            hit = unsafeBitCast(parent, to: AXUIElement.self)
+        }
+        guard let hit, CFEqual(hit, control) else { throw BenchmarkError("Another view covers the test control.") }
+        guard let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left),
+              let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left)
+        else { throw BenchmarkError("Could not prepare the test click.") }
+        down.setIntegerValueField(.mouseEventClickState, value: 1)
+        up.setIntegerValueField(.mouseEventClickState, value: 1)
+        let start = hostTime()
+        down.post(tap: .cghidEventTap)
+        usleep(8_000)
+        up.post(tap: .cghidEventTap)
+        return Press(start: start, roundTripMilliseconds: (hostTime() - start) * 1_000)
+    }
+
 }
 
 private func hostTime() -> Double {
@@ -238,7 +277,16 @@ private func percentile(_ sorted: [Double], _ proportion: Double) -> String {
         }
         var selectors = [ChatSelector(title: args[2], option: "--first-match"),
                          ChatSelector(title: args[3], option: "--second-match")]
+        var input: BenchmarkInput?
         for offset in stride(from: 4, to: args.count, by: 2) {
+            if args[offset] == "--input" {
+                guard input == nil, let choice = BenchmarkInput(rawValue: args[offset + 1]) else {
+                    fputs("Use --input once with ax or mouse.\n", stderr)
+                    exit(64)
+                }
+                input = choice
+                continue
+            }
             guard let selector = selectors.firstIndex(where: { $0.option == args[offset] }),
                   selectors[selector].match == nil, let match = Int(args[offset + 1]), match > 0 else {
                 fputs("Use each match option once with a positive, one-based index.\nUsage: \(usage)\n", stderr)
@@ -247,7 +295,7 @@ private func percentile(_ sorted: [Double], _ proportion: Double) -> String {
             selectors[selector].match = match
         }
         do {
-            let matched = try await run(pid: pid, count: count, selectors: selectors)
+            let matched = try await run(pid: pid, count: count, selectors: selectors, input: input ?? .ax)
             if matched == 0 { exit(1) }
         } catch {
             fputs("\(error.localizedDescription)\n", stderr)
@@ -255,9 +303,13 @@ private func percentile(_ sorted: [Double], _ proportion: Double) -> String {
         }
     }
 
-    @MainActor private static func run(pid: pid_t, count: Int, selectors: [ChatSelector]) async throws -> Int {
+    @MainActor private static func run(pid: pid_t, count: Int, selectors: [ChatSelector], input: BenchmarkInput) async throws -> Int {
         guard AXIsProcessTrusted() else { throw BenchmarkError("Accessibility permission is required for the benchmark terminal.") }
         _ = NSApplication.shared
+        if input == .mouse {
+            NSRunningApplication(processIdentifier: pid)?.activate(options: [])
+            try await Task.sleep(for: .milliseconds(300))
+        }
         _ = NSScreen.screens
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
         guard let window = content.windows
@@ -276,7 +328,7 @@ private func percentile(_ sorted: [Double], _ proportion: Double) -> String {
         guard matchingWindows.count == 1, let axWindow = matchingWindows.first else {
             throw BenchmarkError("Could not identify one accessibility window matching the captured window.")
         }
-        var buttons = try ChatButtons(window: axWindow, selectors: selectors)
+        var buttons = try ChatButtons(window: axWindow, selectors: selectors, input: input)
         let sidebarRight = buttons.elements.compactMap(axFrame).map(\.maxX).max() ?? window.frame.minX
         let left = max(0.42, (sidebarRight - window.frame.minX + 12) / window.frame.width)
         let right = 0.84
@@ -321,7 +373,7 @@ private func percentile(_ sorted: [Double], _ proportion: Double) -> String {
             throw BenchmarkError("The two transcript regions look too similar. Pick two visually distinct QA chats.")
         }
         print(String(format: "Reference separation %.2f", separation))
-        print("Visual timing starts at AXPress and ends at the first complete capture frame resembling the settled transcript crop after warmup.")
+        print("Visual timing starts at \(buttons.input.eventName) and ends at the first complete capture frame resembling the settled transcript crop after warmup.")
         print("Capture is capped at 60 Hz. It can miss an earlier useful partial frame and cannot time or isolate individual render phases.")
 
         var times: [Double] = []
@@ -354,10 +406,10 @@ private func percentile(_ sorted: [Double], _ proportion: Double) -> String {
             if let first {
                 let elapsed = (first.time - press.start) * 1_000
                 times.append(elapsed)
-                print(String(format: "switch %lld to %d: resemblance %.1f ms, AXPress roundtrip %.1f ms",
+                print(String(format: "switch %lld to %d: resemblance %.1f ms, \(buttons.input.durationLabel) %.1f ms",
                              round + 1, target + 1, elapsed, press.roundTripMilliseconds))
             } else {
-                print(String(format: "switch %lld to %d: no match within 4 s, AXPress roundtrip %.1f ms",
+                print(String(format: "switch %lld to %d: no match within 4 s, \(buttons.input.durationLabel) %.1f ms",
                              round + 1, target + 1, press.roundTripMilliseconds))
             }
             try await Task.sleep(for: .milliseconds(550))
@@ -365,7 +417,7 @@ private func percentile(_ sorted: [Double], _ proportion: Double) -> String {
         let sorted = times.sorted()
         let sortedPresses = pressTimes.sorted()
         print("Resemblance matched \(times.count)/\(count), unmatched \(count - times.count), p50 \(percentile(sorted, 0.50)) ms, p95 \(percentile(sorted, 0.95)) ms")
-        print("AXPress roundtrip \(pressTimes.count) samples, p50 \(percentile(sortedPresses, 0.50)) ms, p95 \(percentile(sortedPresses, 0.95)) ms")
+        print("\(buttons.input.durationLabel) \(pressTimes.count) samples, p50 \(percentile(sortedPresses, 0.50)) ms, p95 \(percentile(sortedPresses, 0.95)) ms")
         return times.count
     }
 }
