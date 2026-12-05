@@ -500,6 +500,11 @@ private struct InsightRanking: View {
     }
 }
 
+private extension Bucket {
+    var chartDollars: Double { Double(valueMicros) / 1_000_000 }
+    var chartTokens: Double { Double(counters.total) }
+}
+
 private struct DailyChart: View {
     var rows: [Bucket]
     #if os(macOS)
@@ -558,15 +563,26 @@ private struct DailyChart: View {
                     Text(L10n.text("apple.insightsview.api_list_price.060458ef")).tag(true)
                 }.pickerStyle(.segmented).labelsHidden().frame(width: 210)
             }
-            Chart(rows) { row in
-                BarMark(
-                    x: .value(L10n.text("apple.insightsview.day.8f2364e1"), row.key),
-                    y: .value(L10n.text("apple.insightsview.usage.8d59829c"), showsValue ? Double(row.valueMicros) / 1_000_000 : Double(row.counters.total)),
-                    width: rows.count > 12 ? .automatic : .fixed(36)
-                )
-                .foregroundStyle(Theme.accent.gradient)
-                .cornerRadius(2)
-                if selectedDay == row.key {
+            Chart {
+                if #available(macOS 15, iOS 18, *) {
+                    BarPlot(rows,
+                            x: .value(L10n.text("apple.insightsview.day.8f2364e1"), \.key),
+                            y: .value(L10n.text("apple.insightsview.usage.8d59829c"), showsValue ? \.chartDollars : \.chartTokens),
+                            width: rows.count > 12 ? .automatic : .fixed(36))
+                        .foregroundStyle(Theme.accent.gradient)
+                        .cornerRadius(2)
+                } else {
+                    ForEach(rows) { row in
+                        BarMark(
+                            x: .value(L10n.text("apple.insightsview.day.8f2364e1"), row.key),
+                            y: .value(L10n.text("apple.insightsview.usage.8d59829c"), showsValue ? row.chartDollars : row.chartTokens),
+                            width: rows.count > 12 ? .automatic : .fixed(36)
+                        )
+                        .foregroundStyle(Theme.accent.gradient)
+                        .cornerRadius(2)
+                    }
+                }
+                if let row = hoveredRow {
                     RuleMark(x: .value(L10n.text("apple.insightsview.selected_day.eab13a3c"), row.key))
                         .foregroundStyle(Theme.secondary)
                         .lineStyle(StrokeStyle(lineWidth: 1, dash: [3]))
