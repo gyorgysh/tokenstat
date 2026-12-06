@@ -80,18 +80,28 @@ try {
         $condition = [System.Windows.Automation.AndCondition]::new(
             [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, $Name),
             [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button))
-        $button = $null
         for ($attempt = 0; $attempt -lt 40; $attempt++) {
             $process.Refresh()
             if ($process.HasExited) { throw "GUI exited while waiting for '$Name'" }
             $script:window = [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
-            $button = $window.FindAll($descendants, $condition) | Where-Object { !$_.Current.IsOffscreen } | Select-Object -First 1
-            if ($button) { break }
+            foreach ($button in $window.FindAll($descendants, $condition)) {
+                $invoke = $null
+                try {
+                    if ($button.Current.IsOffscreen -or !$button.Current.IsEnabled) { continue }
+                    if (!$button.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) { continue }
+                } catch {
+                    $failure = $_.Exception.GetBaseException()
+                    if ($failure -isnot [System.Windows.Automation.ElementNotAvailableException] -and $failure.HResult -ne -2147220991) { throw }
+                    continue
+                }
+
+                # Invoke outside the lookup retry because the click may already have been delivered.
+                $invoke.Invoke()
+                return
+            }
             Start-Sleep -Milliseconds 250
         }
-        if (!$button) { throw "Rail destination '$Name' is missing after layout" }
-        $invoke = $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
-        $invoke.Invoke()
+        throw "No visible, enabled button for '$Name' supported Invoke after layout"
     }
     function Wait-ForControl([string]$Id, [int]$Seconds = 10, [switch]$Enabled, [switch]$IncludePopups, [string]$ExpectedName = '') {
         Write-Host "Waiting for '$Id'"
