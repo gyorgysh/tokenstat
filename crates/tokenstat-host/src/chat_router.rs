@@ -469,9 +469,55 @@ fn append_activity<'a>(
         .map_err(|e| e.to_string())
 }
 
+/// Reuse decoding only when this list request has read exactly the same index
+/// bytes again. Membership and permissions are still verified for each row.
+#[derive(Default)]
+struct ListedRoutingIndex {
+    bytes: Option<Vec<u8>>,
+    members: HashSet<(String, String)>,
+}
+
+impl ListedRoutingIndex {
+    fn verify(&mut self, store: &Store, workspace: &str, id: &str) -> Result<PathBuf, String> {
+        let _lifecycle = crate::work_handoff_store::lifecycle_lock(&store.root)?;
+        let chats = store
+            .conversations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if chats
+            .iter()
+            .find(|chat| chat.id == id)
+            .is_none_or(|chat| chat.workspace_id != workspace)
+        {
+            return Err("this conversation is no longer in that workspace".into());
+        }
+        let current = fs::read(store.root.join("conversations.json")).map_err(|e| e.to_string())?;
+        if self.bytes.as_deref() != Some(&current) {
+            let index: Index = serde_json::from_slice(&current)
+                .map_err(|_| "conversation index could not be verified")?;
+            self.members = index
+                .conversations
+                .into_iter()
+                .map(|chat| (chat.workspace_id, chat.id))
+                .collect();
+            self.bytes = Some(current);
+        }
+        if !self
+            .members
+            .contains(&(workspace.to_owned(), id.to_owned()))
+        {
+            return Err("this conversation is no longer in that workspace".into());
+        }
+        safe_join(&store.root, id)
+    }
+}
+
 impl Store {
     fn router_load(&self, id: &str) -> Result<State, String> {
-        let directory = self.verified_append_directory(id)?;
+        self.router_load_directory(&self.verified_append_directory(id)?)
+    }
+
+    fn router_load_directory(&self, directory: &Path) -> Result<State, String> {
         let path = directory.join("routing.json");
         match fs::symlink_metadata(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -609,11 +655,27 @@ impl Store {
         self.current_send_conversation(id)?;
         self.router_load(id).map(|s| self.router_view(&s))
     }
+    fn listed_routing(
+        &self,
+        workspace: &str,
+        id: &str,
+        index: &mut ListedRoutingIndex,
+    ) -> Result<Value, String> {
+        validate_record_id(id)?;
+        let _acceptance = crate::chat_receipts::Operation::conversation(&self.root, id)?;
+        crate::workspace_policy::require_current_access().map_err(|e| e.to_string())?;
+        let directory = index.verify(self, workspace, id)?;
+        self.router_load_directory(&directory)
+            .map(|state| self.router_view(&state))
+    }
+
     pub fn attach_routing(&self, rows: &mut Value) {
         if let Some(rows) = rows.as_array_mut() {
+            let mut index = ListedRoutingIndex::default();
             for row in rows {
-                if let Some(id) = row["id"].as_str().map(str::to_owned)
-                    && let Ok(state) = self.routing(&id)
+                if let (Some(workspace), Some(id)) =
+                    (row["workspaceId"].as_str(), row["id"].as_str())
+                    && let Ok(state) = self.listed_routing(workspace, id, &mut index)
                 {
                     row["routing"] = state;
                 }
@@ -1203,6 +1265,203 @@ mod tests {
         store.save().unwrap();
         (temp, store)
     }
+    #[test]
+    fn listed_routing_rechecks_durable_membership_and_routing_files() {
+        let (_temp, store) = fixture();
+        let (workspace, id) = ("workspace-test", "route-test");
+        let mut index = ListedRoutingIndex::default();
+        let original = store.listed_routing(workspace, id, &mut index).unwrap();
+        assert_eq!(original, store.routing(id).unwrap());
+
+        let index_path = store.root.join("conversations.json");
+        let original_bytes = fs::read(&index_path).unwrap();
+        let mut moved: Value = serde_json::from_slice(&original_bytes).unwrap();
+        moved["conversations"][0]["workspaceId"] = json!("workspace-away");
+        replace_chat_file(&index_path, &serde_json::to_vec(&moved).unwrap()).unwrap();
+        assert!(store.listed_routing(workspace, id, &mut index).is_err());
+        assert!(
+            store
+                .listed_routing("workspace-away", id, &mut index)
+                .is_err()
+        );
+
+        replace_chat_file(&index_path, br#"{"conversations":[]}"#).unwrap();
+        assert!(store.listed_routing(workspace, id, &mut index).is_err());
+        replace_chat_file(&index_path, &original_bytes).unwrap();
+        assert_eq!(
+            store.listed_routing(workspace, id, &mut index).unwrap(),
+            original
+        );
+        // Leave the same byte length and modification time on the same file.
+        let timestamp = fs::metadata(&index_path).unwrap().modified().unwrap();
+        fs::write(&index_path, vec![b'{'; original_bytes.len()]).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&index_path)
+            .unwrap()
+            .set_modified(timestamp)
+            .unwrap();
+        assert!(store.listed_routing(workspace, id, &mut index).is_err());
+        replace_chat_file(&index_path, &original_bytes).unwrap();
+
+        let folder = store.root.join(id);
+        fs::create_dir_all(&folder).unwrap();
+        let routing = folder.join("routing.json");
+        fs::write(&routing, br#"{"custom":true,"note":"updated"}"#).unwrap();
+        let custom = store.listed_routing(workspace, id, &mut index).unwrap();
+        assert_ne!(original, custom);
+        assert_eq!(custom, store.routing(id).unwrap());
+        // A customized state survives damaged defaults. A missing or inherited
+        // state must still fail if its policy cannot be loaded.
+        fs::write(store.root.join("routing-defaults.json"), b"{").unwrap();
+        assert_eq!(
+            store.listed_routing(workspace, id, &mut index).unwrap(),
+            custom
+        );
+        fs::remove_file(&routing).unwrap();
+        assert!(store.listed_routing(workspace, id, &mut index).is_err());
+        fs::remove_file(store.root.join("routing-defaults.json")).unwrap();
+        #[cfg(unix)]
+        {
+            let outside = _temp.path().join("outside.json");
+            fs::write(&outside, b"{}").unwrap();
+            std::os::unix::fs::symlink(outside, &routing).unwrap();
+            assert!(store.listed_routing(workspace, id, &mut index).is_err());
+            assert!(store.routing(id).is_err());
+        }
+    }
+
+    #[test]
+    fn listed_routing_rechecks_a_queued_row_after_its_receipt_lock() {
+        let (_temp, store) = fixture();
+        let (workspace, id) = ("workspace-test", "route-test");
+        let mut index = ListedRoutingIndex::default();
+        store.listed_routing(workspace, id, &mut index).unwrap();
+        let held = crate::chat_receipts::Operation::conversation(&store.root, id).unwrap();
+        let worker = Arc::clone(&store);
+        let (start, started) = std::sync::mpsc::sync_channel(0);
+        let (reply, received) = std::sync::mpsc::channel();
+        let waiting = std::thread::spawn(move || {
+            start.send(()).unwrap();
+            reply
+                .send(worker.listed_routing(workspace, id, &mut index))
+                .unwrap();
+        });
+        started.recv().unwrap();
+        assert!(matches!(
+            received.recv_timeout(Duration::from_millis(40)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        // A second owner can move a chat while the listing is queued.
+        let path = store.root.join("conversations.json");
+        let lifecycle = crate::work_handoff_store::lifecycle_lock(&store.root).unwrap();
+        let mut updated: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        updated["conversations"][0]["workspaceId"] = json!("workspace-away");
+        replace_chat_file(&path, &serde_json::to_vec(&updated).unwrap()).unwrap();
+        drop(lifecycle);
+        drop(held);
+        assert!(
+            received
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .is_err()
+        );
+        waiting.join().unwrap();
+    }
+
+    #[test]
+    fn listed_routing_rechecks_the_remote_grant_after_waiting() {
+        const CHILD: &str = "chat::router::tests::listed_routing_revocation_child";
+        let identity = tempfile::tempdir().unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("TOKENSTAT_IDENTITY_DIR", identity.path())
+            .args([
+                "--exact",
+                CHILD,
+                "--ignored",
+                "--format",
+                "pretty",
+                "--color",
+                "never",
+            ])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success() && stdout.contains(&format!("test {CHILD} ... ok")),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "uses a temporary process-wide identity in the parent test"]
+    fn listed_routing_revocation_child() {
+        let isolated = tempfile::tempdir().unwrap();
+        tokenstat_paths::configure_mobile(
+            isolated.path().join("data"),
+            isolated.path().join("cache"),
+        )
+        .unwrap();
+        let (_temp, store) = fixture();
+        let (workspace, id) = ("workspace-test", "route-test");
+        let peer = "11".repeat(32);
+        let key = tokenstat_identity::public_key_from_hex(&peer).unwrap();
+        tokenstat_identity::PeerStore::update(|peers| {
+            peers.add_approved(&key, "Fixture phone", None, "2026-01-01");
+            ((), true)
+        })
+        .unwrap();
+        let set_grant = |allowed| {
+            crate::workspace_policy::set_allowed_by_with_label(
+                &peer,
+                allowed,
+                crate::access_audit::Authority::Console,
+                None,
+            )
+            .unwrap()
+        };
+        set_grant(true);
+        let mut index = ListedRoutingIndex::default();
+        crate::request_context::with_remote_peer(&peer, || {
+            store.listed_routing(workspace, id, &mut index)
+        })
+        .unwrap();
+        let held = crate::chat_receipts::Operation::conversation(&store.root, id).unwrap();
+        let worker = Arc::clone(&store);
+        let remote = peer.clone();
+        let (start, started) = std::sync::mpsc::sync_channel(0);
+        let (reply, received) = std::sync::mpsc::channel();
+        let waiting = std::thread::spawn(move || {
+            start.send(()).unwrap();
+            let result = crate::request_context::with_remote_peer(&remote, || {
+                worker.listed_routing(workspace, id, &mut index)
+            });
+            reply.send(result).unwrap();
+        });
+        started.recv().unwrap();
+        assert!(matches!(
+            received.recv_timeout(Duration::from_millis(40)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        set_grant(false);
+        drop(held);
+        let denied = received
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap_err();
+        assert!(denied.contains("access"), "{denied}");
+        waiting.join().unwrap();
+        // Even an empty list (no per-row checks) must honor the final grant.
+        let raw = crate::request_context::with_remote_peer(&peer, || {
+            crate::dispatch::call_sessionless("chat.list", r#"{"workspaceId":"workspace-test"}"#)
+                .unwrap()
+        });
+        let answer: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(answer["ok"], false);
+        assert_eq!(answer["error"]["code"], "workspace_not_allowed");
+    }
+
     fn refusal() -> Limit {
         Limit {
             provider: "codex".into(),

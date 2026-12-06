@@ -2009,6 +2009,7 @@ fn chat_call(method: &str, params: &str) -> Result<Value, DispatchError> {
             store.attach_routing(&mut value);
             attach_branch_pulls(&mut value);
             crate::chat_pulls::attach(&mut value);
+            crate::workspace_policy::require_current_access()?;
             crate::chat_pulls::listed(&workspace);
             Ok(value)
         }
