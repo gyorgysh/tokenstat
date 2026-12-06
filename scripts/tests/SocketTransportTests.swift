@@ -255,16 +255,18 @@ private final class ProtocolServer: @unchecked Sendable {
     }
 
     private static func idlePoolChecks() throws {
+        let burstArrived = DispatchSemaphore(value: 0)
+        let releaseBurst = DispatchSemaphore(value: 0)
         let started = DispatchSemaphore(value: 0)
         let release = DispatchSemaphore(value: 0)
         let slowDone = DispatchSemaphore(value: 0)
         let server = try ProtocolServer(replies: [], servePool: { listener in
             for _ in 0..<4 {
                 var ready = pollfd(fd: listener, events: Int16(POLLIN), revents: 0)
-                guard poll(&ready, 1, 5_000) > 0 else { return }
+                guard poll(&ready, 1, 10_000) > 0 else { return }
                 let connection = accept(listener, nil, nil)
                 guard connection >= 0 else { return }
-                DispatchQueue.global().async {
+                Thread.detachNewThread {
                     defer { close(connection) }
                     var noPipe: Int32 = 1
                     _ = setsockopt(connection, SOL_SOCKET, SO_NOSIGPIPE, &noPipe, socklen_t(MemoryLayout<Int32>.size))
@@ -279,9 +281,10 @@ private final class ProtocolServer: @unchecked Sendable {
                         request.removeAll(keepingCapacity: true)
                         if line.contains("fixture.slow") {
                             started.signal()
-                            guard release.wait(timeout: .now() + 4) == .success else { return }
+                            guard release.wait(timeout: .now() + 20) == .success else { return }
                         } else if line.contains("fixture.burst") {
-                            Thread.sleep(forTimeInterval: 0.20)
+                            burstArrived.signal()
+                            guard releaseBurst.wait(timeout: .now() + 10) == .success else { return }
                         }
                         let reply = Data("{\"ok\":true,\"result\":{}}\n".utf8)
                         let written = reply.withUnsafeBytes { write(connection, $0.baseAddress, $0.count) }
@@ -290,24 +293,41 @@ private final class ProtocolServer: @unchecked Sendable {
                 }
             }
         })
-        let transport = SocketTransport(path: server.path, idleTrimDelay: .milliseconds(700))
-        for repeatBurst in [false, true] {
-            let previous = descriptors(connectedTo: server.path)
-            DispatchQueue.concurrentPerform(iterations: 4) { _ in
-                let reply = try! transport.call(method: "fixture.burst", params: "{}", patience: 3)
-                precondition(reply.contains("\"ok\":true"))
+        let transport = SocketTransport(path: server.path, idleTrimDelay: .seconds(3))
+        func burst(reusing previous: Set<Int32>? = nil) -> Set<Int32> {
+            // Keep all four calls in flight without relying on GCD's worker count.
+            let completed = DispatchGroup()
+            for _ in 0..<4 {
+                completed.enter()
+                Thread.detachNewThread {
+                    defer { completed.leave() }
+                    let reply = try! transport.call(method: "fixture.burst", params: "{}", patience: 10)
+                    precondition(reply.contains("\"ok\":true"))
+                }
             }
+            for _ in 0..<4 {
+                precondition(burstArrived.wait(timeout: .now() + 10) == .success, "Burst did not reach four connections")
+            }
+
             let held = descriptors(connectedTo: server.path)
-            precondition(held.count == 4 && (!repeatBurst || held == previous), "Burst did not reuse the full warm pool")
+            precondition(held.count == 4, "Burst did not hold four connections")
+            if let previous {
+                precondition(held == previous, "Burst did not reuse the full warm pool")
+            }
+            for _ in 0..<4 { releaseBurst.signal() }
+            precondition(completed.wait(timeout: .now() + 10) == .success, "Burst did not complete")
+            return held
         }
+        let firstBurst = burst()
+        _ = burst(reusing: firstBurst)
         DispatchQueue.global().async {
-            let reply = try! transport.call(method: "fixture.slow", params: "{}", patience: 4)
+            let reply = try! transport.call(method: "fixture.slow", params: "{}", patience: 20)
             precondition(reply.contains("\"ok\":true"))
             slowDone.signal()
         }
-        precondition(started.wait(timeout: .now() + 1) == .success)
+        precondition(started.wait(timeout: .now() + 10) == .success)
         func waitForEndpoints(_ count: Int) {
-            let deadline = DispatchTime.now() + 2
+            let deadline = DispatchTime.now() + 10
             while DispatchTime.now() < deadline && descriptors(connectedTo: server.path).count != count {
                 Thread.sleep(forTimeInterval: 0.01)
             }
@@ -319,7 +339,7 @@ private final class ProtocolServer: @unchecked Sendable {
         let probe = try transport.call(method: "protocol", params: "{}", patience: 2)
         precondition(probe.contains("\"ok\":true") && descriptors(connectedTo: server.path) == ready)
         release.signal()
-        precondition(slowDone.wait(timeout: .now() + 1) == .success)
+        precondition(slowDone.wait(timeout: .now() + 10) == .success)
         waitForEndpoints(1)
         print("Socket transport trims idle surplus and preserves burst reuse, an active request, and one hot connection")
     }
