@@ -30,7 +30,16 @@ fn request(service: &Service, token: &str, request: Value) -> io::Result<Value> 
         .map_err(|_| unavailable())
 }
 fn call(service: &Service, name: &str, args: Value) -> Value {
-    request(service, &tokenstat_identity::hex(&service.shared.token), json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})).unwrap()
+    request(
+        service,
+        &tokenstat_identity::hex(&service.shared.token),
+        call_request(name, args),
+    )
+    .unwrap()
+}
+
+fn call_request(name: &str, args: Value) -> Value {
+    json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})
 }
 
 #[test]
@@ -384,12 +393,19 @@ fn a_large_escaped_context_fits_the_bounded_mcp_response() {
         Box::new(|| true),
     )
     .unwrap();
-    let response = call(&sdk, "team_context", json!({}));
+    // Check the production frame limit without timing a multi-megabyte socket transfer.
+    let response = handle(
+        &sdk.shared,
+        call_request("team_context", json!({})),
+        sdk.shared.generation.load(Ordering::Acquire),
+    );
+    let frame = encode_frame(&response, RESPONSE).unwrap();
+    assert!(frame.len() > 6 * 1024 * 1024);
+    let response: Value = serde_json::from_slice(&frame).unwrap();
     assert_eq!(
         response["result"]["structuredContent"]["data"]["message"]["text"],
         text
     );
-    assert!(serde_json::to_vec(&response).unwrap().len() > 6 * 1024 * 1024);
 }
 
 #[test]
