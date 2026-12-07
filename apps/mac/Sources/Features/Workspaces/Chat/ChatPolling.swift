@@ -79,8 +79,13 @@ import Foundation
     }
     private var loop: Loop?
     private var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    func isWatching(_ owner: Owner) -> Bool {
+        loop?.owner == owner
+    }
+
     func watch(owner: Owner, cycle: @escaping @MainActor @Sendable () async -> Void,
                interval: @escaping @MainActor @Sendable () -> Duration,
+               start: @escaping @MainActor () -> Void = {},
                stop: @escaping @MainActor () -> Void) async {
         guard !Task.isCancelled else { return }
         let lease = UUID()
@@ -100,6 +105,7 @@ import Foundation
                     if self?.loop?.ticket == ticket { self?.cancel() }
                 }
                 loop = Loop(owner: owner, ticket: ticket, task: task, stop: stop)
+                start()
             }
         } onCancel: {
             Task { @MainActor [weak self] in self?.release(lease) }

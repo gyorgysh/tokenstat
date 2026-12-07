@@ -1433,12 +1433,35 @@ final class ChatModel {
     @ObservationIgnored private var sidebarRunningRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var sidebarRunningRefreshGeneration: UInt64 = 0
 
+    private var isActivelyPollingSelectedFolder: Bool {
+        guard let owner = pollingIdentity else { return false }
+        return pollWatcher.isWatching(owner)
+    }
+
     private func foldersNeedingRunningRefresh() -> [String] {
-        chatListCache.compactMap { folderID, list in
-            guard list.contains(where: \.running) else { return nil }
-            if folderID == self.folderID, pollingIdentity != nil { return nil }
-            return folderID
+        var targets = Set(chatListCache.compactMap { folderID, list in
+            list.contains(where: \.running) ? folderID : nil
+        })
+        if let folderID, chats.contains(where: \.running) || selected?.running == true {
+            targets.insert(folderID)
         }
+        if let folderID, isActivelyPollingSelectedFolder {
+            targets.remove(folderID)
+        }
+        return targets.sorted()
+    }
+
+    private func syncActiveFolderFromSidebarCache(_ folder: String) {
+        guard self.folderID == folder, !openingConversation, !isLoading,
+              self.peer == Bridge.chatRoute(workspaceID: folder, peer: nil).peer,
+              let list = chatListCache[folder] else { return }
+        if chats != list { chats = list }
+        if let id = selected?.id,
+           let current = list.first(where: { $0.id == id }),
+           current != selected {
+            selected = current
+        }
+        settleNotifications()
     }
 
     private func scheduleSidebarRunningRefresh() {
@@ -1474,6 +1497,7 @@ final class ChatModel {
                     if let held = backoff[folder], held.next > .now { continue }
                     if await self.warmWorkspacePreviews(folder, includeMessages: false) {
                         backoff[folder] = nil
+                        self.syncActiveFolderFromSidebarCache(folder)
                     } else {
                         let wait = min((backoff[folder]?.wait ?? .seconds(2)) * 2, .seconds(60))
                         backoff[folder] = (wait, .now + wait)
@@ -3147,11 +3171,15 @@ final class ChatModel {
 
     func watchPolls() async {
         guard !Task.isCancelled, let owner = pollingIdentity else { return }
+        defer { scheduleSidebarRunningRefresh() }
         await pollWatcher.watch(owner: owner, cycle: { [weak self] in
             guard let self, self.pollingIdentity == owner else { return }
             await self.poll(forceStatus: false)
-        }, interval: { [weak self] in self?.pollInterval ?? .seconds(2) }, stop: { [weak self] in
+        }, interval: { [weak self] in self?.pollInterval ?? .seconds(2) }, start: { [weak self] in
+            self?.scheduleSidebarRunningRefresh()
+        }, stop: { [weak self] in
             self?.cancelPollReads(owner: owner)
+            self?.scheduleSidebarRunningRefresh()
         })
     }
 

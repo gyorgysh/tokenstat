@@ -41,29 +41,39 @@ import Foundation
         precondition(published == 2)
 
         let watcher = ChatPollWatcher<String>(), cycles = Wire()
-        var stops = 0
+        var starts = 0, stops = 0
         let start: @MainActor (String) -> Task<Void, Never> = { owner in
             Task { await watcher.watch(owner: owner, cycle: { await cycles.read() },
-                                       interval: { .seconds(100) }, stop: { stops += 1 }) }
+                                       interval: { .seconds(100) },
+                                       start: { starts += 1 },
+                                       stop: { stops += 1 }) }
         }
+        precondition(!watcher.isWatching("A"))
         let one = start("A"), two = start("A")
         await until { cycles.calls == 1 }
+        precondition(watcher.isWatching("A") && !watcher.isWatching("B") && starts == 1)
         for _ in 0..<100 { await Task.yield() }
         one.cancel(); await one.value
-        precondition(stops == 0, "One view retired the other view's producer")
+        precondition(stops == 0 && watcher.isWatching("A"), "One view retired the other view's producer")
         two.cancel(); await two.value; await until { stops == 1 }
+        precondition(!watcher.isWatching("A"))
         let successor = start("B")
         await until { cycles.calls == 2 }
+        precondition(watcher.isWatching("B") && starts == 2)
         cycles.finish(0)
         for _ in 0..<100 { await Task.yield() }
-        precondition(stops == 1, "Old canceled cycle retired its successor")
+        precondition(stops == 1 && watcher.isWatching("B"), "Old canceled cycle retired its successor")
         successor.cancel(); await successor.value; await until { stops == 2 }
+        precondition(!watcher.isWatching("B"))
         cycles.finish(1)
         let displaced = start("A"); await until { cycles.calls == 3 }
+        precondition(watcher.isWatching("A"))
         let replacement = start("B"); await until { cycles.calls == 4 }; await displaced.value
+        precondition(watcher.isWatching("B") && !watcher.isWatching("A"))
         displaced.cancel(); for _ in 0..<100 { await Task.yield() }
-        precondition(stops == 3)
+        precondition(stops == 3 && watcher.isWatching("B"))
         replacement.cancel(); await replacement.value; await until { stops == 4 }
+        precondition(!watcher.isWatching("B"))
         cycles.finish(2); cycles.finish(3)
 
         var cadence = ChatPollCadence()
