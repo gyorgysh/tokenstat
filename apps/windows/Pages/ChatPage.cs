@@ -1105,11 +1105,15 @@ internal sealed partial class ChatPage : Page, IInspectorContent, IToolbarItems
             });
             if (id == current) box.SelectedIndex = box.Items.Count - 1;
         }
-        if (box.SelectedIndex < 0 && box.Items.Count > 0) box.SelectedIndex = 0;
+        if (box.SelectedIndex < 0 && current.Length > 0)
+        {
+            box.Items.Insert(0, new ComboBoxItem { Content = SessionIdentityRows.BackendLabel(current), Tag = current });
+            box.SelectedIndex = 0;
+        }
         box.SelectionChanged += async (_, _) =>
         {
-            if (_suppress || box.SelectedItem is not ComboBoxItem item) return;
-            var next = item.Tag as string ?? "";
+            if (_suppress || box.SelectedItem is not ComboBoxItem { Tag: string next } ||
+                next.Length == 0 || next == current) return;
             var gate = Format.Text(Backend(next), "gateTier");
             var patch = new JsonObject { ["backend"] = next };
             if (gate == "bypassOnly") patch["autonomy"] = "bypass";

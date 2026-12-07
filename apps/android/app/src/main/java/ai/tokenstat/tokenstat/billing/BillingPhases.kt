@@ -66,7 +66,7 @@ const val RECURRENCE_NON_RECURRING = 3
 data class PricedPhase(val priceMicros: Long, val billingPeriod: String, val cycles: Int, val recurrenceMode: Int = 0)
 
 fun firstPeriodDiscount(phases: List<PricedPhase>): Int? {
-    if (phases.size < 2) return null
+    if (phases.size != 2) return null
     val first = phases.first()
     val regular = phases.last()
     val once = first.cycles == 1 || (first.cycles == 0 && first.recurrenceMode == RECURRENCE_NON_RECURRING)

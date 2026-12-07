@@ -39,9 +39,9 @@ internal static class SessionIdentityRows
         return body;
     }
 
-    private static string BackendLabel(string backend) => backend switch {
-        "claude" => "Claude", "codex" => "Codex", "grok" => "Grok", "muse" => "Muse",
-        "cursor" => "Cursor", "opencode" or "opencode2" => "OpenCode", "agy" => "Antigravity", _ => backend,
+    internal static string BackendLabel(string backend) => backend switch {
+        "claude" => "Claude", "codex" => "Codex", "grok" => "Grok Build", "muse" => "Muse",
+        "cursor" => "Cursor (legacy)", "opencode" or "opencode2" => "OpenCode", "agy" => "Antigravity", _ => backend,
     };
 
     private static TextBlock Help(string text) => new() { Text = text, FontSize = 11, Opacity = .65, TextWrapping = TextWrapping.Wrap };

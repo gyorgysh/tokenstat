@@ -299,7 +299,8 @@ final class ClientStore {
             guard let subscription = product.subscription,
                   let offer = subscription.introductoryOffer,
                   await subscription.isEligibleForIntroOffer else { continue }
-            if offer.paymentMode != .freeTrial, offer.periodCount == 1,
+            if ClientStoreProduct(rawValue: product.id)?.interval == .year,
+               offer.paymentMode != .freeTrial, offer.periodCount == 1,
                offer.period == subscription.subscriptionPeriod, offer.price < product.price {
                 deals[product.id] = offer
             }

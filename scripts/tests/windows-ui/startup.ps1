@@ -103,7 +103,8 @@ try {
         }
         throw "No visible, enabled button for '$Name' supported Invoke after layout"
     }
-    function Wait-ForControl([string]$Id, [int]$Seconds = 10, [switch]$Enabled, [switch]$IncludePopups, [string]$ExpectedName = '') {
+    function Wait-ForControl([string]$Id, [int]$Seconds = 10, [switch]$Enabled, [switch]$IncludePopups,
+                             [string]$ExpectedName = '', [string]$ExpectedSelection = '') {
         Write-Host "Waiting for '$Id'"
         $condition = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::AutomationIdProperty, $Id)
         for ($attempt = 0; $attempt -lt $Seconds * 4; $attempt++) {
@@ -120,8 +121,20 @@ try {
                     if ($candidate -and !$candidate.Current.IsOffscreen) { $control = $candidate; break }
                 }
             }
-            if ($control -and !$control.Current.IsOffscreen -and (!$Enabled -or $control.Current.IsEnabled) -and
-                (!$ExpectedName -or $control.Current.Name -eq $ExpectedName)) { return $control }
+            try {
+                if ($control -and !$control.Current.IsOffscreen -and (!$Enabled -or $control.Current.IsEnabled) -and
+                    (!$ExpectedName -or $control.Current.Name -eq $ExpectedName)) {
+                    if (!$ExpectedSelection) { return $control }
+                    $selection = $null
+                    if ($control.TryGetCurrentPattern([System.Windows.Automation.SelectionPattern]::Pattern, [ref]$selection)) {
+                        $selected = @($selection.Current.GetSelection())
+                        if ($selected.Count -eq 1 -and $selected[0].Current.Name -eq $ExpectedSelection) { return $control }
+                    }
+                }
+            } catch {
+                $failure = $_.Exception.GetBaseException()
+                if ($failure -isnot [System.Windows.Automation.ElementNotAvailableException] -and $failure.HResult -ne -2147220991) { throw }
+            }
             Start-Sleep -Milliseconds 250
         }
         $window.FindAll($descendants, [System.Windows.Automation.Condition]::TrueCondition) |
@@ -275,12 +288,7 @@ try {
     # Backend/persona discovery can repaint the composer after the transcript
     # opens. Wait for its new native control to finish layout before invoking.
     Invoke-Control (Wait-ForControl 'chat.setup')
-    $agent = Wait-ForControl 'chat.setup.agent' 10 -Enabled
-    $selection = $agent.GetCurrentPattern([System.Windows.Automation.SelectionPattern]::Pattern)
-    $selectedAgent = @($selection.Current.GetSelection())
-    if ($selectedAgent.Count -ne 1 -or $selectedAgent[0].Current.Name -ne 'Codex') {
-        throw 'Opening Setup did not render the selected native agent control'
-    }
+    Wait-ForControl 'chat.setup.agent' -Enabled -ExpectedSelection 'Codex' | Out-Null
     $draft = Wait-ForControl 'chat.composer'
     Wait-ForControl 'chat.send' | Out-Null
     if ($draft.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value -ne 'Retained unsent smoke draft') {
@@ -344,11 +352,7 @@ try {
     # Repeat the production setup rebuild after reopening. Nested inspector
     # content must release its logical owner even if its card was unmounted.
     Invoke-Control (Wait-ForControl 'chat.setup')
-    $agent = Wait-ForControl 'chat.setup.agent' 10 -Enabled
-    $selectedAgent = @($agent.GetCurrentPattern([System.Windows.Automation.SelectionPattern]::Pattern).Current.GetSelection())
-    if ($selectedAgent.Count -ne 1 -or $selectedAgent[0].Current.Name -ne 'Codex') {
-        throw 'Reopening Setup lost the selected agent'
-    }
+    Wait-ForControl 'chat.setup.agent' -Enabled -ExpectedSelection 'Codex' | Out-Null
     Invoke-Control (Wait-ForControl 'chat.setup.done')
     # Explicit information is the same action for chat and terminal rows.
     # Resolve within the retained row, then confirm the native copyable ID

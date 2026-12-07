@@ -5,16 +5,26 @@ and MCP server. They develop together under one version number. A stable
 release carries every CLI target and the macOS desktop app. The Windows
 desktop is a review build. Newest first.
 
-## [1.29.0]
+## [1.29.0] - 2026-12-08
+
+### Added
+
+- Agent setup detects legacy Cursor and Grok CLIs and offers an upgrade to the unified Grok Build CLI. Existing Cursor chats keep their transcript and native session ID. Switch the agent to Grok Build in Setup to continue with the saved context.
 
 ### Changed
 
 - On Mac, chats in the sidebar are prepared after launch, so they open at once and without a loading placeholder.
 - On Mac, switching chats leaves hidden workspace views on their last visible project. Sidebar warming and transcript loading do less work before the newest messages are visible.
+- On Mac, Home and Insights reuse data as you switch between them. Local Insights shares an archive scan across reports.
+- On Mac, charts show a cached preview while they load and reopen faster when you return to a chat.
+- On iPhone and iPad, authorized terminals appear as soon as they load, even while the machine is still loading chats.
 
 ### Fixed
 
 - On iPhone and iPad, older messages keep their place while a reply is streaming or more history loads.
+- On iPhone and iPad, pulling to refresh a machine finishes while its page stays open.
+- On Mac, a build with an identical bundled host daemon keeps the running daemon. Extra host connections close after a burst of requests.
+- On iPhone and iPad, Cyber Week pricing only appears on eligible yearly subscriptions. On Android, offers with multiple introductory prices keep their regular offer details.
 - Antigravity chats show when background tasks keep a turn open. A stalled wait ends with a retry message, and a final result clears Working even if the CLI lingers.
 - Consecutive Codex messages keep their paragraph break when a reply starts with an empty update. A final update using the alternate content field no longer repeats text already shown.
 - On Mac, a project with a long recent chat history leaves room for other projects’ sidebar previews.

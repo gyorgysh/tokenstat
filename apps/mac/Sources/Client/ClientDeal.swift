@@ -137,19 +137,24 @@ struct ClientDealOffer: ViewModifier {
                 lastOffered = Date.now.timeIntervalSince1970
                 showing = true
             }
+            .onChange(of: percent) { _, current in
+                if current == nil { showing = false }
+            }
             .sheet(isPresented: $showing, onDismiss: {
                 guard openPlansAfterClose else { return }
                 openPlansAfterClose = false
                 store.showPaywall = true
             }) {
-                ClientDealSheet(percent: percent ?? store.dealPercent() ?? 0) {
-                    openPlansAfterClose = true
-                    showing = false
-                } onClose: {
-                    showing = false
+                if let percent {
+                    ClientDealSheet(percent: percent) {
+                        openPlansAfterClose = true
+                        showing = false
+                    } onClose: {
+                        showing = false
+                    }
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
                 }
-                .presentationDetents([.large])
-                .presentationDragIndicator(.visible)
             }
     }
 }

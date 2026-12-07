@@ -112,6 +112,7 @@ class BillingPhasesTest {
     fun firstYearDiscountIsRounded() {
         val half = listOf(PricedPhase(24_000_000, "P1Y", 1), PricedPhase(48_000_000, "P1Y", 0))
         assertEquals(50, firstPeriodDiscount(half))
+        assertNull(firstPeriodDiscount(half.take(1) + PricedPhase(36_000_000, "P1Y", 1) + half.last()))
         assertNull(firstPeriodDiscount(listOf(PricedPhase(0, "P1M", 1), PricedPhase(48_000_000, "P1Y", 0))))
         assertNull(firstPeriodDiscount(listOf(PricedPhase(2_000_000, "P1M", 3), PricedPhase(5_000_000, "P1M", 0))))
         assertNull(firstPeriodDiscount(listOf(PricedPhase(48_000_000, "P1Y", 0))))
