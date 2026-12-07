@@ -7,49 +7,53 @@
 
 //! What Grok's own account says is left of the plan.
 //!
-//! Here rather than in `tokenstat-core` because it makes a request, for the
-//! same reason the Claude Code reader lives here.
-//!
-//! **The token is the one the Grok CLI already stored on this machine.** It is
-//! read from `~/.grok/auth.json`, used against xAI's own endpoint, and dropped.
-//! It is never written into the archive, never included in a sync payload, and
-//! never sent anywhere except to the vendor it belongs to.
-//!
-//! Read only, and that includes the token itself. The stored credential carries
-//! a refresh token, and using it would rotate the one the CLI is holding and
-//! sign the user out of their own tool. An expired token is reported as an
-//! expired token, and refreshing it stays the CLI's job.
+//! Unified Grok Build 2.0 stores a Cursor-backed session (`cursor::session`) in
+//! `~/.grok/auth.json` and exposes `grok usage --json`. Legacy Grok CLI stores
+//! an xAI OIDC token (`https://auth.x.ai::...`) for xAI's billing endpoint.
+//! Both shapes are supported here, and refresh tokens are never rotated by
+//! tokenstat.
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
 use tokenstat_core::limits::{LimitSeverity, ProviderLimits, UsageWindow};
 
-/// Monthly credits. `?format=credits` on the same path answers with the weekly
-/// window instead, which is a different shape rather than a subset.
+use crate::cursor::{LimitsFailure, LimitsReading};
+
 const BILLING_URL: &str = "https://cli-chat-proxy.grok.com/v1/billing";
-
-/// The CLI identifies itself with this on the billing call, and the endpoint
-/// answers 401 without it.
 const TOKEN_AUTH: &str = "xai-grok-cli";
+const GROK_DIRS: &[&str] = &[".grok/bin"];
+const CLI_TIMEOUT: Duration = Duration::from_secs(25);
 
-/// The account file the CLI keeps, keyed by `<issuer>::<client id>`.
-///
-/// One entry per signed-in client. The keys are not known ahead of time, so the
-/// whole map is read and the freshest usable entry wins.
 #[derive(Debug, Deserialize)]
 struct StoredAccounts(std::collections::BTreeMap<String, StoredAccount>);
 
 #[derive(Debug, Deserialize)]
 struct StoredAccount {
-    /// The access token. Named `key` by the CLI, not `access_token`.
     key: String,
-    /// RFC 3339, e.g. `2026-08-05T09:26:42.270306Z`.
     #[serde(default)]
     expires_at: Option<String>,
+    #[serde(default)]
+    create_time: Option<String>,
+    #[serde(default)]
+    oidc_issuer: Option<String>,
 }
 
-/// `{"config": {...}}` for both shapes the endpoint answers with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AccountKind {
+    Cursor,
+    Xai,
+}
+
+#[derive(Debug, Clone)]
+struct AccountCandidate {
+    kind: AccountKind,
+    key: String,
+    expires_at_ms: Option<i64>,
+    created_at_ms: Option<i64>,
+}
+
 #[derive(Debug, Deserialize)]
 struct BillingResponse {
     #[serde(default)]
@@ -63,17 +67,14 @@ struct BillingConfig {
     monthly_limit: Option<Credits>,
     #[serde(default)]
     used: Option<Credits>,
-    /// Weekly shape.
     #[serde(default)]
     credit_usage_percent: Option<f64>,
     #[serde(default)]
     current_period: Option<Period>,
-    /// Present in both.
     #[serde(default)]
     billing_period_end: Option<String>,
 }
 
-/// Every quantity is wrapped: `{"val": 15000}`.
 #[derive(Debug, Deserialize)]
 struct Credits {
     #[serde(default)]
@@ -86,63 +87,200 @@ struct Period {
     kind: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CliUsage {
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    plan: Option<String>,
+    #[serde(default)]
+    period: Option<String>,
+    #[serde(default)]
+    used_percent: Option<f64>,
+    #[serde(default)]
+    resets_at: Option<String>,
+}
+
 /// Read the limits for the Grok account signed in on this machine.
-///
-/// Never returns an error, for the reason the other providers do not: a missing
-/// login, an expired token or an unreachable endpoint are all "we cannot say",
-/// and this lands on a dashboard beside numbers that are known.
 pub fn fetch() -> ProviderLimits {
-    let account = directories::UserDirs::new()
-        .and_then(|dirs| stored_account(dirs.home_dir().join(".grok").as_path()));
-    fetch_account(account)
+    fetch_with_meta().limits
+}
+
+/// Read Grok's subscription windows with merged-account metadata.
+pub fn fetch_with_meta() -> LimitsReading {
+    let home = default_grok_home();
+    fetch_home(home.as_deref(), &[], &[])
 }
 
 /// Use the same vendor quota reader with the account from this CLI home.
-pub fn fetch_profile(home: &std::path::Path) -> ProviderLimits {
-    fetch_account(stored_account(home))
+pub fn fetch_profile(home: &Path) -> ProviderLimits {
+    let env = [
+        ("GROK_HOME".to_string(), home.display().to_string()),
+        (
+            "GROK_LEADER_SOCKET".to_string(),
+            home.join("l.sock").display().to_string(),
+        ),
+    ];
+    fetch_profile_with_env(home, &env, &[])
 }
 
-fn fetch_account(account: Option<StoredAccount>) -> ProviderLimits {
-    let Some(account) = account else {
-        return ProviderLimits::unavailable(
-            "grok",
-            "Not signed in to Grok, so its limits cannot be read.",
-        );
-    };
+/// Use the same vendor quota reader for an isolated Grok profile environment.
+pub fn fetch_profile_with_env(
+    home: &Path,
+    environment: &[(String, String)],
+    remove: &[&str],
+) -> ProviderLimits {
+    fetch_home(Some(home), environment, remove).limits
+}
 
-    if account
-        .expires_at
-        .as_deref()
-        .and_then(parse_iso_ms)
-        .is_some_and(|ms| ms <= now_ms().saturating_add(60_000))
+fn default_grok_home() -> Option<PathBuf> {
+    std::env::var_os("GROK_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| directories::UserDirs::new().map(|dirs| dirs.home_dir().join(".grok")))
+}
+
+fn fetch_home(
+    home: Option<&Path>,
+    environment: &[(String, String)],
+    remove: &[&str],
+) -> LimitsReading {
+    let candidates = home.map(stored_accounts).unwrap_or_default();
+    let now = now_ms();
+    let mut live = Vec::new();
+    let mut saw_expired = false;
+    for candidate in candidates {
+        if is_expired(candidate.expires_at_ms, now) {
+            saw_expired = true;
+        } else {
+            live.push(candidate);
+        }
+    }
+    let live = ordered_live_candidates(live);
+
+    let mut fallback_note: Option<String> = None;
+    let mut transient_note: Option<String> = None;
+    for candidate in &live {
+        let outcome = match candidate.kind {
+            AccountKind::Cursor => crate::cursor::fetch_limits_for_token("grok", &candidate.key),
+            AccountKind::Xai => fetch_xai_account(&candidate.key),
+        };
+        match outcome {
+            Ok(reading) => return reading,
+            Err(LimitsFailure::Auth(note) | LimitsFailure::NoWindows(note)) => {
+                fallback_note.get_or_insert(note);
+            }
+            Err(LimitsFailure::Transient(note)) => {
+                transient_note.get_or_insert(note);
+            }
+        }
+    }
+
+    if let Some(note) = transient_note
+        && fallback_note.is_none()
     {
-        return ProviderLimits::unavailable(
-            "grok",
+        return unavailable(note);
+    }
+
+    if let Some(reading) = cli_usage(home, environment, remove) {
+        return reading;
+    }
+
+    if let Some(note) = fallback_note {
+        return unavailable(note);
+    }
+    if saw_expired {
+        return unavailable(
             "The stored Grok login has expired. Run any `grok` command to refresh it.",
         );
     }
+    unavailable("Not signed in to Grok, so its limits cannot be read.")
+}
 
-    let client = match crate::http::client_builder()
+fn cli_usage(
+    home: Option<&Path>,
+    environment: &[(String, String)],
+    remove: &[&str],
+) -> Option<LimitsReading> {
+    let program = crate::vendor_cli::program("grok", GROK_DIRS)?;
+    let raw = crate::vendor_cli::run_with_env(
+        &program,
+        &["usage", "--json"],
+        GROK_DIRS,
+        CLI_TIMEOUT,
+        environment,
+        remove,
+    )?;
+    let parsed: CliUsage = serde_json::from_str(raw.trim()).ok()?;
+    let limits = cli_reading(parsed, now_ms())?;
+    let account_key = home.and_then(cursor_account_key);
+    let is_merged = account_key.is_some();
+    Some(LimitsReading {
+        limits,
+        account_key,
+        is_merged,
+    })
+}
+
+fn cli_reading(usage: CliUsage, observed_at_ms: i64) -> Option<ProviderLimits> {
+    if usage
+        .status
+        .as_deref()
+        .is_some_and(|status| !status.eq_ignore_ascii_case("ok"))
+    {
+        return None;
+    }
+    let percent = usage.used_percent?;
+    if !percent.is_finite() || percent < 0.0 {
+        return None;
+    }
+    let percent = percent.min(100.0);
+    let label = normalize_period(usage.period.as_deref());
+    let resets_at_ms = usage.resets_at.as_deref().and_then(parse_iso_ms);
+    let plan = usage
+        .plan
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty() && name.len() <= 160);
+    Some(ProviderLimits {
+        profile_id: None,
+        source: "grok".to_string(),
+        plan,
+        windows: vec![UsageWindow {
+            label,
+            scope: None,
+            percent,
+            resets_at_ms,
+            severity: LimitSeverity::from_percent(percent),
+        }],
+        observed_at_ms,
+        note: None,
+        stale: false,
+    })
+}
+
+fn normalize_period(raw: Option<&str>) -> String {
+    let value = raw.unwrap_or("").trim().to_ascii_lowercase();
+    match value.as_str() {
+        "weekly" | "week" | "7d" => "weekly".to_string(),
+        "monthly" | "month" | "30d" => "monthly".to_string(),
+        "daily" | "day" | "1d" => "daily".to_string(),
+        "5-hour" | "5h" | "five_hour" | "five-hour" => "5-hour".to_string(),
+        "" => "billing cycle".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn fetch_xai_account(token: &str) -> Result<LimitsReading, LimitsFailure> {
+    let client = crate::http::client_builder()
         .timeout(Duration::from_secs(15))
         .connect_timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
         .build()
-    {
-        Ok(c) => c,
-        Err(e) => return ProviderLimits::unavailable("grok", e.to_string()),
-    };
+        .map_err(|error| LimitsFailure::Transient(error.to_string()))?;
 
-    let monthly = match get(&client, &account.key, BILLING_URL) {
-        Ok(c) => c,
-        Err(note) => return ProviderLimits::unavailable("grok", note),
-    };
-
-    let weekly = get(
-        &client,
-        &account.key,
-        &format!("{BILLING_URL}?format=credits"),
-    )
-    .ok();
+    let monthly = get(&client, token, BILLING_URL)?;
+    let weekly = get(&client, token, &format!("{BILLING_URL}?format=credits")).ok();
 
     let mut windows = Vec::new();
     if let Some(window) = weekly.as_ref().and_then(weekly_window) {
@@ -153,59 +291,68 @@ fn fetch_account(account: Option<StoredAccount>) -> ProviderLimits {
     }
 
     if windows.is_empty() {
-        return ProviderLimits::unavailable(
-            "grok",
-            "xAI reported no usage windows for this account.",
-        );
+        return Err(LimitsFailure::NoWindows(
+            "xAI reported no usage windows for this account.".to_string(),
+        ));
     }
 
-    ProviderLimits {
-        profile_id: None,
-        source: "grok".to_string(),
-        plan: None,
-        windows,
-        observed_at_ms: now_ms(),
-        note: None,
-        stale: false,
-    }
+    Ok(LimitsReading {
+        limits: ProviderLimits {
+            profile_id: None,
+            source: "grok".to_string(),
+            plan: None,
+            windows,
+            observed_at_ms: now_ms(),
+            note: None,
+            stale: false,
+        },
+        account_key: None,
+        is_merged: false,
+    })
 }
 
 fn get(
     client: &reqwest::blocking::Client,
     token: &str,
     url: &str,
-) -> Result<BillingConfig, String> {
+) -> Result<BillingConfig, LimitsFailure> {
     let response = client
         .get(url)
         .bearer_auth(token)
         .header("x-xai-token-auth", TOKEN_AUTH)
         .header("accept", "application/json")
         .send()
-        .map_err(|e| format!("Could not reach xAI: {e}"))?;
+        .map_err(|e| LimitsFailure::Transient(format!("Could not reach xAI: {e}")))?;
 
     if !response.status().is_success() {
         let status = response.status();
-        return Err(if status == reqwest::StatusCode::UNAUTHORIZED {
-            "The stored Grok login was refused. Run any `grok` command to refresh it.".to_string()
-        } else if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            "xAI is rate limiting the billing endpoint. Try again shortly.".to_string()
-        } else {
-            format!("xAI returned {status} for the billing endpoint.")
-        });
+        return Err(
+            if status == reqwest::StatusCode::UNAUTHORIZED
+                || status == reqwest::StatusCode::FORBIDDEN
+            {
+                LimitsFailure::Auth(
+                    "The stored Grok login was refused. Run any `grok` command to refresh it."
+                        .to_string(),
+                )
+            } else if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                LimitsFailure::Transient(
+                    "xAI is rate limiting the billing endpoint. Try again shortly.".to_string(),
+                )
+            } else {
+                LimitsFailure::Transient(format!("xAI returned {status} for the billing endpoint."))
+            },
+        );
     }
 
     response
         .json::<BillingResponse>()
-        .map_err(|e| format!("Could not read xAI's answer: {e}"))?
+        .map_err(|e| LimitsFailure::Transient(format!("Could not read xAI's answer: {e}")))?
         .config
-        .ok_or_else(|| "xAI answered without a billing configuration.".to_string())
+        .ok_or_else(|| {
+            LimitsFailure::NoWindows("xAI answered without a billing configuration.".to_string())
+        })
 }
 
-/// Credits used against the monthly allowance.
-///
-/// The percentage is worked out here because the endpoint gives the two counts
-/// rather than a percentage, which is the one case where deriving it is not a
-/// guess: both numbers are the vendor's own.
 fn monthly_window(config: &BillingConfig) -> Option<UsageWindow> {
     let limit = config.monthly_limit.as_ref()?.val?;
     let used = config.used.as_ref()?.val?;
@@ -222,11 +369,6 @@ fn monthly_window(config: &BillingConfig) -> Option<UsageWindow> {
     })
 }
 
-/// The weekly window, when this account is on one.
-///
-/// Guarded on the period the endpoint names rather than assumed: an account
-/// billed on some other cycle would otherwise have that cycle's number
-/// reported as a week's.
 fn weekly_window(config: &BillingConfig) -> Option<UsageWindow> {
     let kind = config.current_period.as_ref()?.kind.as_deref()?;
     if kind != "USAGE_PERIOD_TYPE_WEEKLY" {
@@ -242,18 +384,105 @@ fn weekly_window(config: &BillingConfig) -> Option<UsageWindow> {
     })
 }
 
-/// The account the CLI stored, or nothing.
-///
-/// The freshest entry wins. A machine that has signed in more than once holds
-/// several, and the one that expires last is the one still usable.
-fn stored_account(home: &std::path::Path) -> Option<StoredAccount> {
-    let raw = std::fs::read_to_string(home.join("auth.json")).ok()?;
-    serde_json::from_str::<StoredAccounts>(&raw)
-        .ok()?
+fn stored_accounts(home: &Path) -> Vec<AccountCandidate> {
+    let Ok(raw) = std::fs::read_to_string(home.join("auth.json")) else {
+        return Vec::new();
+    };
+    parse_stored_accounts(&raw)
+}
+
+fn parse_stored_accounts(raw: &str) -> Vec<AccountCandidate> {
+    let Ok(accounts) = serde_json::from_str::<StoredAccounts>(raw) else {
+        return Vec::new();
+    };
+    accounts
         .0
-        .into_values()
-        .filter(|a| !a.key.is_empty())
-        .max_by_key(|a| a.expires_at.as_deref().and_then(parse_iso_ms).unwrap_or(0))
+        .into_iter()
+        .filter(|(_, account)| !account.key.trim().is_empty())
+        .map(|(entry_key, account)| AccountCandidate {
+            kind: account_kind(&entry_key, &account),
+            expires_at_ms: account.expires_at.as_deref().and_then(parse_iso_ms),
+            created_at_ms: account.create_time.as_deref().and_then(parse_iso_ms),
+            key: account.key,
+        })
+        .collect()
+}
+
+fn cursor_account_key(home: &Path) -> Option<String> {
+    stored_accounts(home)
+        .into_iter()
+        .filter(|candidate| candidate.kind == AccountKind::Cursor)
+        .max_by_key(|candidate| {
+            (
+                candidate.expires_at_ms.unwrap_or(0),
+                candidate.created_at_ms.unwrap_or(0),
+            )
+        })
+        .map(|candidate| crate::cursor::account_key(&candidate.key))
+}
+
+fn ordered_live_candidates(mut live: Vec<AccountCandidate>) -> Vec<AccountCandidate> {
+    live.sort_by(|a, b| {
+        (
+            b.expires_at_ms.unwrap_or(0),
+            b.created_at_ms.unwrap_or(0),
+            b.kind == AccountKind::Cursor,
+        )
+            .cmp(&(
+                a.expires_at_ms.unwrap_or(0),
+                a.created_at_ms.unwrap_or(0),
+                a.kind == AccountKind::Cursor,
+            ))
+    });
+    let mut best = Vec::new();
+    for candidate in live {
+        if !best
+            .iter()
+            .any(|seen: &AccountCandidate| seen.kind == candidate.kind)
+        {
+            best.push(candidate);
+        }
+    }
+    best
+}
+
+fn account_kind(entry_key: &str, account: &StoredAccount) -> AccountKind {
+    if entry_key.starts_with("cursor::")
+        || account.oidc_issuer.as_deref().is_some_and(is_cursor_host)
+        || crate::discover::jwt_issuer(&account.key)
+            .as_deref()
+            .is_some_and(is_cursor_host)
+    {
+        AccountKind::Cursor
+    } else {
+        AccountKind::Xai
+    }
+}
+
+fn is_cursor_host(value: &str) -> bool {
+    let host = value
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split(['/', ':', '?'])
+        .next()
+        .unwrap_or("");
+    host.eq_ignore_ascii_case("cursor.com")
+        || host.eq_ignore_ascii_case("cursor.sh")
+        || host.ends_with(".cursor.com")
+        || host.ends_with(".cursor.sh")
+}
+
+fn is_expired(expires_at_ms: Option<i64>, now: i64) -> bool {
+    expires_at_ms.is_some_and(|ms| ms <= now.saturating_add(60_000))
+}
+
+fn unavailable(note: impl Into<String>) -> LimitsReading {
+    LimitsReading {
+        limits: ProviderLimits::unavailable("grok", note),
+        account_key: None,
+        is_merged: false,
+    }
 }
 
 fn now_ms() -> i64 {
@@ -284,27 +513,40 @@ mod tests {
             )
             .unwrap();
         }
-        assert_eq!(stored_account(work.path()).unwrap().key, "work-fixture");
-        assert_eq!(
-            stored_account(personal.path()).unwrap().key,
-            "personal-fixture"
-        );
-        assert!(stored_account(&work.path().join("missing")).is_none());
+        assert_eq!(stored_accounts(work.path())[0].key, "work-fixture");
+        assert_eq!(stored_accounts(personal.path())[0].key, "personal-fixture");
+        assert!(stored_accounts(&work.path().join("missing")).is_empty());
     }
 
     #[test]
-    fn the_account_file_parses_the_way_the_cli_writes_it() {
-        let raw = r#"{
-            "https://auth.x.ai::b1a00492": {
-                "key": "token-a", "auth_mode": "oidc",
-                "expires_at": "2026-08-05T09:26:42.270306Z",
-                "refresh_token": "r", "email": "someone@example.com"
+    fn unified_cursor_session_is_classified_separately_from_legacy_xai() {
+        use base64::Engine;
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"iss":"https://authentication.cursor.sh","sub":"example-user"}"#);
+        let synthetic_token = format!("header.{payload}.signature");
+        let raw = serde_json::json!({
+            "cursor::session": {
+                "key": synthetic_token,
+                "auth_mode": "oidc",
+                "create_time": "2026-12-01T17:24:19Z",
+                "expires_at": "2027-01-30T17:24:19Z",
+                "oidc_issuer": "https://cursor.com"
+            },
+            "https://auth.x.ai::example-client": {
+                "key": "token-xai",
+                "auth_mode": "oidc",
+                "create_time": "2026-12-01T17:22:54Z",
+                "expires_at": "2026-12-01T23:22:54Z",
+                "oidc_issuer": "https://auth.x.ai"
             }
-        }"#;
-        let accounts: StoredAccounts = serde_json::from_str(raw).unwrap();
-        let account = accounts.0.into_values().next().unwrap();
-        assert_eq!(account.key, "token-a");
-        assert!(account.expires_at.is_some());
+        })
+        .to_string();
+        let accounts = parse_stored_accounts(&raw);
+        let ordered = ordered_live_candidates(accounts);
+        assert_eq!(ordered.len(), 2);
+        assert_eq!(ordered[0].kind, AccountKind::Cursor);
+        assert_eq!(ordered[1].kind, AccountKind::Xai);
+        assert_eq!(ordered[1].key, "token-xai");
     }
 
     #[test]
@@ -313,13 +555,50 @@ mod tests {
             "a": {"key": "old", "expires_at": "2026-08-01T00:00:00Z"},
             "b": {"key": "new", "expires_at": "2026-09-01T00:00:00Z"}
         }"#;
-        let accounts: StoredAccounts = serde_json::from_str(raw).unwrap();
-        let best = accounts
-            .0
-            .into_values()
-            .max_by_key(|a| a.expires_at.as_deref().and_then(parse_iso_ms).unwrap_or(0))
-            .unwrap();
-        assert_eq!(best.key, "new");
+        let best = ordered_live_candidates(parse_stored_accounts(raw));
+        assert_eq!(best.len(), 1);
+        assert_eq!(best[0].key, "new");
+    }
+
+    #[test]
+    fn cursor_host_check_rejects_spoofed_domains() {
+        assert!(is_cursor_host("https://cursor.com"));
+        assert!(is_cursor_host("https://authentication.cursor.sh/oauth"));
+        assert!(!is_cursor_host("https://auth.x.ai"));
+        assert!(!is_cursor_host("https://evilcursor.com"));
+    }
+
+    #[test]
+    fn cli_usage_json_maps_unified_weekly_window() {
+        let parsed: CliUsage = serde_json::from_str(
+            r#"{
+                "status": "ok",
+                "plan": "Plus",
+                "period": "weekly",
+                "usedPercent": 12.5,
+                "resetsAt": "2026-12-10T18:02:36Z",
+                "payAsYouGo": {"mode": "unlimited", "usedCents": 0},
+                "partialFailure": null
+            }"#,
+        )
+        .unwrap();
+        let limits = cli_reading(parsed, 1_796_669_000_000).unwrap();
+        assert_eq!(limits.source, "grok");
+        assert_eq!(limits.plan.as_deref(), Some("Plus"));
+        assert_eq!(limits.windows.len(), 1);
+        assert_eq!(limits.windows[0].label, "weekly");
+        assert_eq!(limits.windows[0].percent, 12.5);
+        assert_eq!(limits.windows[0].resets_at_ms, Some(1_796_925_756_000));
+        assert_eq!(limits.windows[0].severity, LimitSeverity::Normal);
+    }
+
+    #[test]
+    fn cli_usage_rejects_non_ok_or_missing_percent() {
+        let bad: CliUsage =
+            serde_json::from_str(r#"{"status":"error","usedPercent":0.0}"#).unwrap();
+        assert!(cli_reading(bad, 1).is_none());
+        let missing: CliUsage = serde_json::from_str(r#"{"status":"ok"}"#).unwrap();
+        assert!(cli_reading(missing, 1).is_none());
     }
 
     #[test]

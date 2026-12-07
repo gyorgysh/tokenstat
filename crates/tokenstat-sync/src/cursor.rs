@@ -71,12 +71,40 @@ pub fn logout() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A plan-limit reading alongside the account identity that produced it,
+/// so merged Cursor and Grok Build accounts can be recognized as one plan.
+#[derive(Debug, Clone)]
+pub struct LimitsReading {
+    pub limits: ProviderLimits,
+    pub account_key: Option<String>,
+    pub is_merged: bool,
+}
+
+pub(crate) enum LimitsFailure {
+    Auth(String),
+    NoWindows(String),
+    Transient(String),
+}
+
+impl LimitsFailure {
+    pub(crate) fn into_note(self) -> String {
+        match self {
+            Self::Auth(note) | Self::NoWindows(note) | Self::Transient(note) => note,
+        }
+    }
+}
+
 /// Read Cursor's own subscription windows from its dashboard summary.
 pub fn limits() -> ProviderLimits {
+    limits_with_meta().limits
+}
+
+/// Read Cursor's subscription windows with merged-account metadata.
+pub fn limits_with_meta() -> LimitsReading {
     let token = match creds::cursor_token() {
         Ok(CursorToken::Token(token, _)) => token,
         Ok(CursorToken::Lapsed(expired_ms)) => {
-            return unavailable_limits(format!(
+            return unavailable_reading(format!(
                 "Cursor's sign-in on this machine expired on {}. Open the Cursor app, \
                  or run `cursor-agent login`, to read its limits again.",
                 expiry_day(expired_ms)
@@ -85,45 +113,52 @@ pub fn limits() -> ProviderLimits {
         Ok(CursorToken::Missing) | Err(_) => {
             #[cfg(target_os = "macos")]
             if crate::discover::cursor_safe_storage_unreadable() {
-                return ProviderLimits::unavailable(
-                    "cursor",
-                    "Cursor's saved sign-in is unavailable in Keychain. Allow access to read its plan limits.",
+                return unavailable_reading(
+                    "Cursor's saved sign-in is unavailable in Keychain. Allow access to read its plan limits."
+                        .to_string(),
                 );
             }
-            return ProviderLimits::unavailable(
-                "cursor",
-                "No Cursor session was found, so its limits cannot be read.",
+            return unavailable_reading(
+                "No Cursor session was found, so its limits cannot be read.".to_string(),
             );
         }
     };
-    let client = match crate::http::client_builder()
+    match fetch_limits_for_token("cursor", &token) {
+        Ok(reading) => reading,
+        Err(failure) => unavailable_reading(failure.into_note()),
+    }
+}
+
+pub(crate) fn fetch_limits_for_token(
+    source: &str,
+    token: &str,
+) -> Result<LimitsReading, LimitsFailure> {
+    let vendor = if source == "grok" { "Grok" } else { "Cursor" };
+    let client = crate::http::client_builder()
         .timeout(std::time::Duration::from_secs(15))
         .connect_timeout(std::time::Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
         .build()
-    {
-        Ok(client) => client,
-        Err(error) => {
-            return unavailable_limits(format!("Could not prepare the Cursor request: {error}"));
-        }
-    };
+        .map_err(|error| {
+            LimitsFailure::Transient(format!("Could not prepare the {vendor} request: {error}"))
+        })?;
     let mut request = client
         .post(PERIOD_USAGE_URL)
         .header("Content-Type", "application/json")
         .json(&serde_json::json!({}))
         .header("Referer", "https://cursor.com/settings");
-    let bearer = looks_like_jwt(&token);
-    request = authorize(request, &token);
-    let response = match request.send() {
-        Ok(response) => response,
-        Err(error) => return unavailable_limits(format!("Could not reach Cursor: {error}")),
-    };
+    let bearer = looks_like_jwt(token);
+    request = authorize(request, token);
+    let response = request
+        .send()
+        .map_err(|error| LimitsFailure::Transient(format!("Could not reach {vendor}: {error}")))?;
     if !response.status().is_success() {
         let status = response.status();
-        let note = if status == reqwest::StatusCode::UNAUTHORIZED
-            || status == reqwest::StatusCode::FORBIDDEN
-        {
-            if bearer {
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            let note = if source == "grok" {
+                "The stored Grok login was refused. Run any `grok` command to refresh it."
+                    .to_string()
+            } else if bearer {
                 "Cursor rejected the sign-in found on this machine. Open the Cursor app, \
                  or run `cursor-agent login`, to read its limits again."
                     .to_string()
@@ -131,19 +166,49 @@ pub fn limits() -> ProviderLimits {
                 "Cursor rejected the saved session token. Run `tokenstat auth cursor` \
                  after signing in to the Cursor app."
                     .to_string()
-            }
-        } else {
-            format!("Cursor returned {status} for its usage endpoint.")
-        };
-        return unavailable_limits(note);
-    }
-    let body: serde_json::Value = match response.json() {
-        Ok(body) => body,
-        Err(error) => {
-            return unavailable_limits(format!("Could not read Cursor's usage answer: {error}"));
+            };
+            return Err(LimitsFailure::Auth(note));
         }
-    };
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(LimitsFailure::Transient(format!(
+                "{vendor} is rate limiting its usage endpoint. Try again shortly."
+            )));
+        }
+        return Err(LimitsFailure::Transient(format!(
+            "{vendor} returned {status} for its usage endpoint."
+        )));
+    }
+    let body: serde_json::Value = response.json().map_err(|error| {
+        LimitsFailure::Transient(format!("Could not read {vendor}'s usage answer: {error}"))
+    })?;
     let observed_at_ms = now_ms();
+    let plan_info = cached_plan_info(&client, token);
+    let (windows, plan) = parse_period_usage(&body, plan_info.as_ref(), observed_at_ms);
+    if windows.is_empty() {
+        return Err(LimitsFailure::NoWindows(format!(
+            "{vendor} reported no subscription usage windows."
+        )));
+    }
+    Ok(LimitsReading {
+        limits: ProviderLimits {
+            profile_id: None,
+            source: source.to_string(),
+            plan,
+            windows,
+            observed_at_ms,
+            note: None,
+            stale: false,
+        },
+        account_key: Some(account_key(token)),
+        is_merged: plan_info.as_ref().is_some_and(|info| info.is_merged),
+    })
+}
+
+fn parse_period_usage(
+    body: &serde_json::Value,
+    plan_info: Option<&PlanInfo>,
+    observed_at_ms: i64,
+) -> (Vec<UsageWindow>, Option<String>) {
     let mut windows = [
         (
             "5-hour",
@@ -157,7 +222,7 @@ pub fn limits() -> ProviderLimits {
     ]
     .into_iter()
     .filter_map(|(label, keys)| {
-        let value = find_named_object(&body, keys)?;
+        let value = find_named_object(body, keys)?;
         let percent = number(value, &["usagePercent", "usedPercent", "percentUsed"])?;
         if !percent.is_finite() || !(0.0..=100.0).contains(&percent) {
             return None;
@@ -183,27 +248,27 @@ pub fn limits() -> ProviderLimits {
         && percent.is_finite()
         && (0.0..=100.0).contains(&percent)
     {
+        let label = plan_info
+            .and_then(|info| info.period.clone())
+            .unwrap_or_else(|| "billing cycle".to_string());
         windows.push(UsageWindow {
-            label: "billing cycle".to_string(),
+            label,
             scope: None,
             percent,
             resets_at_ms: body.get("billingCycleEnd").and_then(epoch_or_iso_ms),
             severity: LimitSeverity::from_percent(percent),
         });
     }
-    if windows.is_empty() {
-        return unavailable_limits("Cursor reported no subscription usage windows.".to_string());
-    }
-    let plan = string_value(&body, &["plan", "membershipType", "planName", "planType"])
-        .or_else(|| cached_plan_name(&client, &token));
-    ProviderLimits {
-        profile_id: None,
-        source: "cursor".to_string(),
-        plan,
-        windows,
-        observed_at_ms,
-        note: None,
-        stale: false,
+    let plan = string_value(body, &["plan", "membershipType", "planName", "planType"])
+        .or_else(|| plan_info.and_then(|info| info.plan.clone()));
+    (windows, plan)
+}
+
+fn unavailable_reading(note: String) -> LimitsReading {
+    LimitsReading {
+        limits: unavailable_limits(note),
+        account_key: None,
+        is_merged: false,
     }
 }
 
@@ -221,45 +286,61 @@ fn authorize(
     }
 }
 
-/// How long a plan name is trusted before it is asked for again. A plan
+/// How long plan metadata is trusted before it is asked for again. A plan
 /// changes when somebody upgrades, which is rare next to a limits refresh, and
 /// asking every time doubled the requests and the worst-case wait.
 const PLAN_TTL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
 
-/// The plan name, from a small file beside the usage cache when it is fresh
-/// and belongs to the same account, otherwise from Cursor.
-///
-/// The file holds the plan and a hash of the account id, never the token.
-fn cached_plan_name(client: &reqwest::blocking::Client, token: &str) -> Option<String> {
-    let account = account_key(token);
-    let path = cache_path(Vendor::Cursor, "plan.json").ok();
-    if let Some(path) = &path
-        && cache_is_fresh(path, PLAN_TTL)
-        && let Some(plan) = fs::read_to_string(path)
-            .ok()
-            .and_then(|text| cached_plan_for(&text, &account))
-    {
-        return Some(plan);
-    }
-    let plan = plan_name(client, token)?;
-    if let Some(path) = &path {
-        let record = serde_json::json!({ "account": account, "plan": plan }).to_string();
-        let _ = crate::snapshot::write_private_atomically(path, &record);
-    }
-    Some(plan)
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlanInfo {
+    #[serde(default)]
+    plan: Option<String>,
+    #[serde(default)]
+    period: Option<String>,
+    #[serde(default)]
+    is_merged: bool,
 }
 
-fn cached_plan_for(text: &str, account: &str) -> Option<String> {
-    let record: serde_json::Value = serde_json::from_str(text).ok()?;
-    if record.get("account")?.as_str()? != account {
-        return None;
+#[derive(Debug, Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CachedPlanInfo {
+    account: String,
+    #[serde(flatten)]
+    info: PlanInfo,
+}
+
+fn cached_plan_info(client: &reqwest::blocking::Client, token: &str) -> Option<PlanInfo> {
+    let account = account_key(token);
+    let path = cache_path(Vendor::Cursor, &format!("{account}-plan-info.json")).ok();
+    if let Some(path) = &path
+        && cache_is_fresh(path, PLAN_TTL)
+        && let Some(info) = fs::read_to_string(path)
+            .ok()
+            .and_then(|text| cached_plan_info_for(&text, &account))
+    {
+        return Some(info);
     }
-    record.get("plan")?.as_str().map(str::to_string)
+    let info = fetch_plan_info(client, token)?;
+    if let Some(path) = &path
+        && let Ok(record) = serde_json::to_string(&CachedPlanInfo {
+            account,
+            info: info.clone(),
+        })
+    {
+        let _ = crate::snapshot::write_private_atomically(path, &record);
+    }
+    Some(info)
+}
+
+fn cached_plan_info_for(text: &str, account: &str) -> Option<PlanInfo> {
+    let record: CachedPlanInfo = serde_json::from_str(text).ok()?;
+    (record.account == account).then_some(record.info)
 }
 
 /// Which account a token signs in, as a hash: the JWT subject when there is
 /// one, the token itself otherwise.
-fn account_key(token: &str) -> String {
+pub(crate) fn account_key(token: &str) -> String {
     use sha2::{Digest, Sha256};
     let subject = crate::discover::jwt_subject(token).unwrap_or_else(|| token.trim().to_string());
     Sha256::digest(subject.as_bytes())
@@ -268,8 +349,7 @@ fn account_key(token: &str) -> String {
         .collect()
 }
 
-/// `planInfo.planName` from Cursor's plan endpoint, for example `Pro`.
-fn plan_name(client: &reqwest::blocking::Client, token: &str) -> Option<String> {
+fn fetch_plan_info(client: &reqwest::blocking::Client, token: &str) -> Option<PlanInfo> {
     let request = client
         .post(PLAN_INFO_URL)
         .header("Content-Type", "application/json")
@@ -279,15 +359,39 @@ fn plan_name(client: &reqwest::blocking::Client, token: &str) -> Option<String> 
         return None;
     }
     let body: serde_json::Value = response.json().ok()?;
-    plan_name_from(&body)
+    plan_info_from(&body)
 }
 
-fn plan_name_from(body: &serde_json::Value) -> Option<String> {
-    body.pointer("/planInfo/planName")?
-        .as_str()
+fn plan_info_from(body: &serde_json::Value) -> Option<PlanInfo> {
+    let plan = body
+        .pointer("/planInfo/planName")
+        .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|name| !name.is_empty())
-        .map(str::to_string)
+        .map(str::to_string);
+    let period = body
+        .pointer("/planInfo/includedUsagePeriod")
+        .and_then(serde_json::Value::as_str)
+        .and_then(included_usage_period)
+        .map(str::to_string);
+    let is_merged = body
+        .get("isMerged")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    (plan.is_some() || period.is_some() || is_merged).then_some(PlanInfo {
+        plan,
+        period,
+        is_merged,
+    })
+}
+
+fn included_usage_period(raw: &str) -> Option<&'static str> {
+    match raw.trim() {
+        "INCLUDED_USAGE_PERIOD_WEEKLY" => Some("weekly"),
+        "INCLUDED_USAGE_PERIOD_MONTHLY" => Some("monthly"),
+        "INCLUDED_USAGE_PERIOD_DAILY" => Some("daily"),
+        _ => None,
+    }
 }
 
 /// A calendar day for a sentence, in UTC, since this only says roughly when.
@@ -1247,39 +1351,79 @@ Date,Model,Input (w/ Cache Write),Input (w/o Cache Write),Cache Read,Output Toke
             account,
             account_key("header.eyJzdWIiOiJ1c2VyLTIifQ.signature")
         );
-        let record = serde_json::json!({"account": account, "plan": "Pro"}).to_string();
-        assert_eq!(cached_plan_for(&record, &account), Some("Pro".to_string()));
-        assert_eq!(cached_plan_for(&record, "someone-else"), None);
+        let record = serde_json::json!({
+            "account": account,
+            "plan": "Plus",
+            "period": "weekly",
+            "isMerged": true
+        })
+        .to_string();
+        assert_eq!(
+            cached_plan_info_for(&record, &account),
+            Some(PlanInfo {
+                plan: Some("Plus".to_string()),
+                period: Some("weekly".to_string()),
+                is_merged: true,
+            })
+        );
+        assert_eq!(cached_plan_info_for(&record, "someone-else"), None);
         assert!(!record.contains("signature"));
     }
 
     #[test]
-    fn reads_the_plan_name_from_plan_info() {
-        let body = serde_json::json!({
+    fn reads_plan_period_and_merged_flag_from_plan_info() {
+        let legacy = serde_json::json!({
             "planInfo": {"planName": "Pro", "price": "$20/mo"},
             "nextUpgrade": {"name": "Pro+"}
         });
-        assert_eq!(plan_name_from(&body), Some("Pro".to_string()));
-        assert_eq!(plan_name_from(&serde_json::json!({"planInfo": {}})), None);
+        assert_eq!(
+            plan_info_from(&legacy),
+            Some(PlanInfo {
+                plan: Some("Pro".to_string()),
+                period: None,
+                is_merged: false,
+            })
+        );
+        let merged = serde_json::json!({
+            "planInfo": {
+                "planName": "Plus",
+                "includedUsagePeriod": "INCLUDED_USAGE_PERIOD_WEEKLY",
+                "includedUsageResetsAt": "1796925756229"
+            },
+            "isMerged": true
+        });
+        assert_eq!(
+            plan_info_from(&merged),
+            Some(PlanInfo {
+                plan: Some("Plus".to_string()),
+                period: Some("weekly".to_string()),
+                is_merged: true,
+            })
+        );
+        assert_eq!(plan_info_from(&serde_json::json!({"planInfo": {}})), None);
     }
 
     #[test]
-    fn parses_cursor_billing_cycle_summary() {
+    fn parses_cursor_billing_cycle_and_weekly_merged_summary() {
         let summary = serde_json::json!({
             "billingCycleEnd": "1787650795000",
             "planUsage": {"autoPercentUsed": 100, "apiPercentUsed": 100}
         });
-        let plan = summary.get("planUsage").unwrap();
-        assert_eq!(
-            number(
-                plan,
-                &["totalPercentUsed", "apiPercentUsed", "autoPercentUsed"]
-            ),
-            Some(100.0)
-        );
-        assert_eq!(
-            epoch_or_iso_ms(summary.get("billingCycleEnd").unwrap()),
-            Some(1787650795000)
-        );
+        let (legacy_windows, legacy_plan) = parse_period_usage(&summary, None, 1_000);
+        assert_eq!(legacy_windows.len(), 1);
+        assert_eq!(legacy_windows[0].label, "billing cycle");
+        assert_eq!(legacy_windows[0].percent, 100.0);
+        assert_eq!(legacy_windows[0].resets_at_ms, Some(1787650795000));
+        assert_eq!(legacy_plan, None);
+
+        let merged_info = PlanInfo {
+            plan: Some("Plus".to_string()),
+            period: Some("weekly".to_string()),
+            is_merged: true,
+        };
+        let (merged_windows, merged_plan) = parse_period_usage(&summary, Some(&merged_info), 1_000);
+        assert_eq!(merged_windows.len(), 1);
+        assert_eq!(merged_windows[0].label, "weekly");
+        assert_eq!(merged_plan.as_deref(), Some("Plus"));
     }
 }

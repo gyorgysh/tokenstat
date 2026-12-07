@@ -4297,11 +4297,13 @@ fn fetch_usage_limits(_force: bool) -> Value {
     {
         let skip = tokenstat_sync::config::limits_skip();
         let skipped = |id: &str| skip.iter().any(|s| s == id);
-        let mut providers = std::thread::scope(|scope| {
+        let (mut providers, merged_cursor) = std::thread::scope(|scope| {
             let claude = (!skipped("claude_code"))
                 .then(|| scope.spawn(|| crate::claude_usage::read(_force)));
-            let cursor = (!skipped("cursor")).then(|| scope.spawn(tokenstat_sync::cursor::limits));
-            let grok = (!skipped("grok")).then(|| scope.spawn(tokenstat_sync::grok_limits::fetch));
+            let cursor =
+                (!skipped("cursor")).then(|| scope.spawn(tokenstat_sync::cursor::limits_with_meta));
+            let grok = (!skipped("grok"))
+                .then(|| scope.spawn(tokenstat_sync::grok_limits::fetch_with_meta));
             let muse = (!skipped("muse")).then(|| scope.spawn(tokenstat_sync::muse_limits::fetch));
             let opencode =
                 (!skipped("opencode")).then(|| scope.spawn(tokenstat_sync::opencode_limits::fetch));
@@ -4322,6 +4324,22 @@ fn fetch_usage_limits(_force: bool) -> Value {
                     })
                 })
             };
+            let take_meta = |handle: Option<
+                std::thread::ScopedJoinHandle<'_, tokenstat_sync::cursor::LimitsReading>,
+            >,
+                             source: &str,
+                             fail: &str| {
+                handle.map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| tokenstat_sync::cursor::LimitsReading {
+                            limits: tokenstat_core::limits::ProviderLimits::unavailable(
+                                source, fail,
+                            ),
+                            account_key: None,
+                            is_merged: false,
+                        })
+                })
+            };
             if let Some(p) = take(
                 claude,
                 "claude_code",
@@ -4329,15 +4347,20 @@ fn fetch_usage_limits(_force: bool) -> Value {
             ) {
                 out.push(p);
             }
-            if let Some(p) = take(
+            let cursor_reading = take_meta(
                 cursor,
                 "cursor",
                 "Reading the Cursor limits failed unexpectedly.",
-            ) {
-                out.push(p);
+            );
+            let grok_reading =
+                take_meta(grok, "grok", "Reading the Grok limits failed unexpectedly.");
+            let merged_cursor =
+                cursor_merged_into_grok(cursor_reading.as_ref(), grok_reading.as_ref());
+            if !merged_cursor && let Some(reading) = cursor_reading {
+                out.push(reading.limits);
             }
-            if let Some(p) = take(grok, "grok", "Reading the Grok limits failed unexpectedly.") {
-                out.push(p);
+            if let Some(reading) = grok_reading {
+                out.push(reading.limits);
             }
             if let Some(p) = take(muse, "muse", "Reading the Muse limits failed unexpectedly.") {
                 out.push(p);
@@ -4356,7 +4379,7 @@ fn fetch_usage_limits(_force: bool) -> Value {
             ) {
                 out.push(p);
             }
-            out
+            (out, merged_cursor)
         });
 
         let own = crate::profiles::own_logins();
@@ -4389,8 +4412,10 @@ fn fetch_usage_limits(_force: bool) -> Value {
                                     &environment,
                                     crate::profiles::inherited_auth(&environment),
                                 ),
-                                "grok" => tokenstat_sync::grok_limits::fetch_profile(
+                                "grok" => tokenstat_sync::grok_limits::fetch_profile_with_env(
                                     std::path::Path::new(&environment.first()?.1),
+                                    &environment,
+                                    crate::profiles::inherited_auth(&environment),
                                 ),
                                 _ => return None,
                             };
@@ -4403,6 +4428,9 @@ fn fetch_usage_limits(_force: bool) -> Value {
             });
         }
 
+        if merged_cursor {
+            tokenstat_core::limits::cache::remove(&["cursor"]);
+        }
         tokenstat_core::limits::cache::store(&providers);
         let providers = tokenstat_core::limits::cache::backfill(providers)
             .into_iter()
@@ -4415,6 +4443,21 @@ fn fetch_usage_limits(_force: bool) -> Value {
 
         serde_json::to_value(providers).unwrap_or_else(|_| json!([]))
     }
+}
+
+#[cfg(feature = "local-host")]
+fn cursor_merged_into_grok(
+    cursor: Option<&tokenstat_sync::cursor::LimitsReading>,
+    grok: Option<&tokenstat_sync::cursor::LimitsReading>,
+) -> bool {
+    let (Some(cursor), Some(grok)) = (cursor, grok) else {
+        return false;
+    };
+    cursor.is_merged
+        && grok.is_merged
+        && grok.limits.has_reading()
+        && cursor.account_key.is_some()
+        && cursor.account_key == grok.account_key
 }
 
 #[cfg(not(feature = "local-host"))]
@@ -6241,5 +6284,61 @@ mod tests {
                 "{out}"
             );
         });
+    }
+
+    #[cfg(feature = "local-host")]
+    #[test]
+    fn merged_cursor_collapses_into_grok_only_for_the_same_merged_account() {
+        let reading = |source: &str, account: Option<&str>, is_merged: bool, has_window: bool| {
+            let mut limits = tokenstat_core::limits::ProviderLimits::unavailable(source, "");
+            if has_window {
+                limits.note = None;
+                limits.windows.push(tokenstat_core::limits::UsageWindow {
+                    label: "weekly".into(),
+                    scope: None,
+                    percent: 0.0,
+                    resets_at_ms: Some(1_796_925_756_229),
+                    severity: tokenstat_core::limits::LimitSeverity::Normal,
+                });
+            }
+            tokenstat_sync::cursor::LimitsReading {
+                limits,
+                account_key: account.map(str::to_string),
+                is_merged,
+            }
+        };
+
+        let merged_cursor = reading("cursor", Some("acct-1"), true, true);
+        let merged_grok = reading("grok", Some("acct-1"), true, true);
+        assert!(cursor_merged_into_grok(
+            Some(&merged_cursor),
+            Some(&merged_grok)
+        ));
+
+        let legacy_cursor = reading("cursor", Some("acct-1"), false, true);
+        assert!(!cursor_merged_into_grok(
+            Some(&legacy_cursor),
+            Some(&merged_grok)
+        ));
+
+        let legacy_grok = reading("grok", None, false, true);
+        assert!(!cursor_merged_into_grok(
+            Some(&merged_cursor),
+            Some(&legacy_grok)
+        ));
+
+        let other_grok = reading("grok", Some("acct-2"), true, true);
+        assert!(!cursor_merged_into_grok(
+            Some(&merged_cursor),
+            Some(&other_grok)
+        ));
+
+        let failed_grok = reading("grok", Some("acct-1"), true, false);
+        assert!(!cursor_merged_into_grok(
+            Some(&merged_cursor),
+            Some(&failed_grok)
+        ));
+
+        assert!(!cursor_merged_into_grok(Some(&merged_cursor), None));
     }
 }

@@ -204,6 +204,11 @@ pub fn jwt_subject(token: &str) -> Option<String> {
     jwt_claims(token)?.get("sub")?.as_str().map(str::to_string)
 }
 
+/// The `iss` claim of a JWT, to route a stored session to its own backend.
+pub(crate) fn jwt_issuer(token: &str) -> Option<String> {
+    jwt_claims(token)?.get("iss")?.as_str().map(str::to_string)
+}
+
 fn jwt_claims(token: &str) -> Option<serde_json::Value> {
     let payload = token.trim().split('.').nth(1)?;
     let bytes = base64url_decode(payload)?;
@@ -281,8 +286,8 @@ fn keychain_password(service: &str, account: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn jwt(exp: i64) -> String {
-        let claims = serde_json::json!({"exp": exp}).to_string();
+    fn jwt_with_claims(claims: serde_json::Value) -> String {
+        let claims = claims.to_string();
         let mut payload = String::new();
         const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
         for chunk in claims.as_bytes().chunks(3) {
@@ -297,10 +302,19 @@ mod tests {
         format!("header.{payload}.signature")
     }
 
+    fn jwt(exp: i64) -> String {
+        jwt_with_claims(serde_json::json!({"exp": exp}))
+    }
+
     #[test]
     fn reads_the_expiry_of_a_jwt() {
         assert_eq!(jwt_expiry(&jwt(1_790_136_811)), Some(1_790_136_811));
         assert_eq!(jwt_expiry("not-a-jwt"), None);
+        let issuer_token = jwt_with_claims(serde_json::json!({"iss": "https://example.test"}));
+        assert_eq!(
+            jwt_issuer(&issuer_token),
+            Some("https://example.test".to_string())
+        );
     }
 
     #[test]

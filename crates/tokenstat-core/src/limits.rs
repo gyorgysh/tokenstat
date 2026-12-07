@@ -157,10 +157,41 @@ pub mod cache {
                 all.insert(keep.cache_key(), keep);
             }
         }
+        write_cache(&path, &all);
+    }
+
+    /// Drop cached entries superseded by another provider reading.
+    pub fn remove(keys: &[&str]) {
+        if keys.is_empty() {
+            return;
+        }
+        let Some(path) = path() else { return };
+        remove_from(&path, keys);
+    }
+
+    fn load_from(path: &std::path::Path) -> BTreeMap<String, ProviderLimits> {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    fn remove_from(path: &std::path::Path, keys: &[&str]) {
+        let mut all = load_from(path);
+        let before = all.len();
+        for key in keys {
+            all.remove(*key);
+        }
+        if all.len() != before {
+            write_cache(path, &all);
+        }
+    }
+
+    fn write_cache(path: &std::path::Path, all: &BTreeMap<String, ProviderLimits>) {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if let Ok(raw) = serde_json::to_string_pretty(&all) {
+        if let Ok(raw) = serde_json::to_string_pretty(all) {
             let _ = std::fs::write(path, raw);
         }
     }
@@ -223,6 +254,29 @@ pub mod cache {
         let merged = merge(vec![work], &cache);
         assert_eq!(merged[0].windows[0].percent, 19.0);
         assert!(merged[0].stale);
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn removing_a_superseded_key_keeps_other_cached_providers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("limits-cache.json");
+        let mut cursor = ProviderLimits::unavailable("cursor", "");
+        cursor.windows.push(super::UsageWindow {
+            label: "weekly".into(),
+            scope: None,
+            percent: 0.0,
+            resets_at_ms: Some(1_796_925_756_229),
+            severity: super::LimitSeverity::Normal,
+        });
+        let mut grok = cursor.clone();
+        grok.source = "grok".into();
+        let seeded = BTreeMap::from([(cursor.cache_key(), cursor), (grok.cache_key(), grok)]);
+        write_cache(&path, &seeded);
+        remove_from(&path, &["cursor"]);
+        let after = load_from(&path);
+        assert!(!after.contains_key("cursor"));
+        assert!(after.contains_key("grok"));
     }
 }
 
