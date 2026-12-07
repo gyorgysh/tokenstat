@@ -490,6 +490,14 @@ struct CompletedWork {
     finished_at: Instant,
 }
 
+struct TurnCompletion {
+    backend: String,
+    activity_revision: u64,
+    status: &'static str,
+    exit_code: Option<i32>,
+    phase: &'static str,
+}
+
 enum SendOutcome {
     Started(Conversation),
     Suppressed(Conversation),
@@ -4369,7 +4377,7 @@ impl Store {
             )?;
         }
 
-        let measure = (chat.backend == "codex")
+        let measure = matches!(chat.backend.as_str(), "codex" | "agy")
             .then(|| crate::chat_edit_measure::EditMeasure::start(Path::new(&workspace.path)));
         if let Err(error) = crate::account_session::check_current()
             .map_err(crate::error::DispatchError::from)
@@ -4520,7 +4528,7 @@ impl Store {
         let opencode_hook_home = opencode_hook_home.clone();
         let response_output_dir = response_output_dir.clone();
         std::thread::spawn(move || {
-            Arc::clone(&store).drain(
+            let completion = Arc::clone(&store).drain_process(
                 &chat_id,
                 &inspection_launch,
                 &info.id,
@@ -4540,10 +4548,11 @@ impl Store {
             }
             drop(controls);
             drop(prompt_file);
-            let _ = store.finish_turn(
+            let _ = store.finish_turn_with_completion(
                 &chat_id,
                 &info.id,
                 Some(runner),
+                Some(completion),
                 || {
                     if let Some(token) = turn_token {
                         store.revoke_turn_token(&token);
@@ -4755,6 +4764,7 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(test)]
     fn drain(
         self: Arc<Self>,
         id: &str,
@@ -4762,8 +4772,35 @@ impl Store {
         pty: &str,
         raw_path: &PathBuf,
         response_output_dir: &Path,
-        mut measure: Option<crate::chat_edit_measure::EditMeasure>,
+        measure: Option<crate::chat_edit_measure::EditMeasure>,
     ) {
+        let completion = Arc::clone(&self).drain_process(
+            id,
+            launch,
+            pty,
+            raw_path,
+            response_output_dir,
+            measure,
+        );
+        self.remember_completed_work(id, completion.activity_revision, completion.phase);
+        tokenstat_sync::push::activity_in_background(
+            id,
+            completion.activity_revision,
+            completion.phase,
+        );
+        self.emit_turn_completion(id, &completion);
+        let _ = self.mark_last_message(id, now_ms(), "agent");
+    }
+
+    fn drain_process(
+        self: Arc<Self>,
+        id: &str,
+        launch: &crate::chat_inspection::Launch,
+        pty: &str,
+        raw_path: &PathBuf,
+        response_output_dir: &Path,
+        mut measure: Option<crate::chat_edit_measure::EditMeasure>,
+    ) -> TurnCompletion {
         let manager = tokenstat_pty::manager();
         let backend = launch.backend.as_str();
         let launch_model = launch.requested_model.as_deref();
@@ -4796,6 +4833,7 @@ impl Store {
         let mut assistant_text = String::new();
         let mut muse_sign_in_required = false;
         let mut agy_stop = None;
+        let mut agy_stop_at: Option<Instant> = None;
         let mut questions = crate::chat_question::Scanner::default();
         let mut plans = crate::chat_plan::Scanner::default();
         let deadline = self.get(id).ok().and_then(|chat| {
@@ -4879,14 +4917,21 @@ impl Store {
                 && deadline.is_some_and(|when| Instant::now() >= when)
             {
                 let _ = self.stop_pty(id, pty);
-            } else if agy_stop.is_none()
-                && status
-                    .as_ref()
-                    .is_ok_and(|info| info.alive && offset >= info.total_bytes)
-                && let Some(reason) = parser.agy_stop(Instant::now())
-                && self.stop_pty(id, pty).is_ok()
-            {
-                agy_stop = Some(reason);
+            } else if status.as_ref().is_ok_and(|info| info.alive) {
+                let now = Instant::now();
+                let should_stop = if agy_stop.is_none() {
+                    status.as_ref().is_ok_and(|info| {
+                        offset >= info.total_bytes || parser.agy_stop_overdue(now)
+                    }) && parser.agy_stop(now).is_some()
+                } else {
+                    agy_stop_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(1))
+                };
+                if should_stop && let Some(reason) = parser.agy_stop(now) {
+                    if self.stop_pty(id, pty).is_ok() {
+                        agy_stop = Some(reason);
+                    }
+                    agy_stop_at = Some(now);
+                }
             }
             match status {
                 Err(_) => break,
@@ -4991,7 +5036,8 @@ impl Store {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(id);
         let agy_result = parser.agy_succeeded();
-        let agy_finished = agy_stop.is_some() && agy_result == Some(true) && !stopped;
+        let agy_finished =
+            agy_result == Some(true) && !stopped && (agy_stop.is_some() || exit != Some(0));
         let limit = parser.take_limit().or_else(|| {
             if agy_finished {
                 return None;
@@ -5011,22 +5057,14 @@ impl Store {
         {
             let _ = self.router_observe(id, activity_revision, limit);
         }
-        let agy_stalled =
-            agy_stop == Some(crate::transcript::AgyStop::BackgroundStalled) && agy_result.is_none();
-        if agy_stalled && !stopped {
-            self.record_events(id, backend, vec![Event::Failed {
-                text: "Antigravity's background tasks stopped reporting progress. Send a message to retry in this chat.".into(),
-            }]);
-        }
-        let status = if muse_sign_in_required
-            || (!stopped && (limited || agy_stalled || agy_result == Some(false)))
-        {
-            "error"
-        } else if agy_finished {
-            "ok"
-        } else {
-            turn_status(exit, stopped)
-        };
+        let status =
+            if muse_sign_in_required || (!stopped && (limited || agy_result == Some(false))) {
+                "error"
+            } else if agy_finished {
+                "ok"
+            } else {
+                turn_status(exit, stopped)
+            };
         if status == "error"
             && let Some((provider, model)) = crate::local_models::chat_selection(launch_model)
             && let Err(message) =
@@ -5039,19 +5077,27 @@ impl Store {
             "stopped" => "stopped",
             _ => "failed",
         };
-        self.remember_completed_work(id, activity_revision, phase);
-        tokenstat_sync::push::activity_in_background(id, activity_revision, phase);
+        manager.forget_reader(pty, &reader);
+        let _ = manager.close(pty);
+        TurnCompletion {
+            backend: backend.into(),
+            activity_revision,
+            status,
+            exit_code: exit.filter(|_| !agy_finished),
+            phase,
+        }
+    }
+
+    fn emit_turn_completion(&self, id: &str, completion: &TurnCompletion) {
         self.record_events(
             id,
-            backend,
+            &completion.backend,
             vec![Event::Done {
-                status: status.into(),
-                exit_code: exit.filter(|_| !agy_finished),
+                status: completion.status.into(),
+                exit_code: completion.exit_code,
             }],
         );
-        let _ = self.mark_last_message(id, now_ms(), "agent");
-
-        if let Some(reason) = chat_notification(status)
+        if let Some(reason) = chat_notification(completion.status)
             .filter(|_| !crate::presence::is_watched(id) && self.routing_notifications_enabled(id))
         {
             let conversation = id.to_string();
@@ -5063,10 +5109,9 @@ impl Store {
                     && !crate::presence::is_watched(&conversation)
             });
         }
-        manager.forget_reader(pty, &reader);
-        let _ = manager.close(pty);
     }
 
+    #[cfg(test)]
     fn finish_turn(
         &self,
         id: &str,
@@ -5075,9 +5120,21 @@ impl Store {
         retire_credentials: impl FnOnce(),
         cleanup: impl FnOnce(),
     ) -> Result<(), String> {
+        self.finish_turn_with_completion(id, pty, runner, None, retire_credentials, cleanup)
+    }
+
+    fn finish_turn_with_completion(
+        &self,
+        id: &str,
+        pty: &str,
+        runner: Option<crate::chat_receipts::RunnerLease>,
+        completion: Option<TurnCompletion>,
+        retire_credentials: impl FnOnce(),
+        cleanup: impl FnOnce(),
+    ) -> Result<(), String> {
         retire_credentials();
         let branch = self.folder_branch(id);
-        let _acceptance = crate::chat_receipts::Operation::conversation(&self.root, id)?;
+        let acceptance = crate::chat_receipts::Operation::conversation(&self.root, id);
 
         if self
             .active
@@ -5090,13 +5147,21 @@ impl Store {
         }
         self.deny_pending_approvals(id);
         cleanup();
-        let status = self.stop_running(id, branch);
+        if let Some(end) = completion.as_ref() {
+            self.remember_completed_work(id, end.activity_revision, end.phase);
+            tokenstat_sync::push::activity_in_background(id, end.activity_revision, end.phase);
+        }
+        let status = self.stop_running_after_turn(id, branch, completion.is_some());
+        if let Some(end) = completion.as_ref() {
+            self.emit_turn_completion(id, end);
+        }
 
         self.active
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(id);
         drop(runner);
+        let lock_error = acceptance.err();
 
         if STORE
             .get()
@@ -5105,7 +5170,11 @@ impl Store {
         {
             crate::chat_pulls::turn_ended(&chat.workspace_id, id);
         }
-        status.map(|_| ())
+        match (status, lock_error) {
+            (Err(error), _) => Err(error),
+            (Ok(_), Some(error)) => Err(error),
+            (Ok(_), None) => Ok(()),
+        }
     }
 
     fn record_events(&self, id: &str, backend: &str, events: Vec<Event>) {
@@ -5581,20 +5650,36 @@ impl Store {
         id: &str,
         branch: Option<Option<String>>,
     ) -> Result<Conversation, String> {
+        self.stop_running_after_turn(id, branch, false)
+    }
+
+    fn stop_running_after_turn(
+        &self,
+        id: &str,
+        branch: Option<Option<String>>,
+        completed_turn: bool,
+    ) -> Result<Conversation, String> {
+        let now = now_ms();
         let chat = self.edit_conversation(id, |chat| {
             chat.running = false;
-            chat.updated_at_ms = now_ms();
+            chat.updated_at_ms = chat.updated_at_ms.max(now);
+            if completed_turn {
+                chat.last_message_at_ms = Some(now);
+                chat.last_message_author = Some("agent".into());
+            }
             if let Some(branch) = branch {
                 chat.branch = branch;
             }
             Ok(chat.clone())
         })?;
 
-        tokenstat_sync::push::activity_in_background(
-            id,
-            chat.run_revision.unwrap_or(chat.send_revision),
-            "stopped",
-        );
+        if !completed_turn {
+            tokenstat_sync::push::activity_in_background(
+                id,
+                chat.run_revision.unwrap_or(chat.send_revision),
+                "stopped",
+            );
+        }
         Ok(chat)
     }
 
@@ -11168,6 +11253,103 @@ mod tests {
     }
 
     #[test]
+    fn finish_turn_clears_running_before_writing_done_and_updates_work_overview() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::at(root.path().join("chat"));
+        conversation_for_receipts(&store, "ordered-finish");
+        store
+            .edit_conversation("ordered-finish", |chat| {
+                chat.running = true;
+                chat.send_revision = 4;
+                chat.run_revision = Some(4);
+                Ok(())
+            })
+            .unwrap();
+        store
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert("ordered-finish".into(), "live-pty".into());
+        let saw_running_during_cleanup = std::cell::Cell::new(false);
+        let saw_done_during_cleanup = std::cell::Cell::new(true);
+        store
+            .finish_turn_with_completion(
+                "ordered-finish",
+                "live-pty",
+                None,
+                Some(TurnCompletion {
+                    backend: "agy".into(),
+                    activity_revision: 4,
+                    status: "ok",
+                    exit_code: None,
+                    phase: "done",
+                }),
+                || {},
+                || {
+                    saw_running_during_cleanup.set(store.get("ordered-finish").unwrap().running);
+                    let (events, _) = store.events("ordered-finish", 0).unwrap();
+                    saw_done_during_cleanup.set(
+                        events
+                            .iter()
+                            .any(|record| record["event"]["kind"] == "done"),
+                    );
+                },
+            )
+            .unwrap();
+        assert!(
+            saw_running_during_cleanup.get(),
+            "cleanup still runs before idle is published"
+        );
+        assert!(
+            !saw_done_during_cleanup.get(),
+            "done must not appear before cleanup and idle transition"
+        );
+        let finished = store.get("ordered-finish").unwrap();
+        assert!(!finished.running);
+        assert_eq!(finished.last_message_author.as_deref(), Some("agent"));
+        assert!(finished.last_message_at_ms.is_some());
+        let (events, _) = store.events("ordered-finish", 0).unwrap();
+        assert_eq!(events.last().unwrap()["event"]["kind"], "done");
+        assert_eq!(events.last().unwrap()["event"]["status"], "ok");
+        assert_eq!(store.work_overview()[0].3, "done");
+    }
+
+    #[test]
+    fn finish_turn_clears_running_even_when_conversation_lock_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::at(root.path().join("chat"));
+        conversation_for_receipts(&store, "blocked-lock");
+        store.set_running("blocked-lock", true).unwrap();
+        store
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert("blocked-lock".into(), "dead-pty".into());
+        fs::create_dir(store.root.join("send-lifecycle.lock")).unwrap();
+        let cleaned = std::cell::Cell::new(false);
+        let result = store.finish_turn(
+            "blocked-lock",
+            "dead-pty",
+            None,
+            || {},
+            || cleaned.set(true),
+        );
+        assert!(result.is_err());
+        assert!(cleaned.get(), "turn cleanup still runs when lock fails");
+        assert!(
+            !store.get("blocked-lock").unwrap().running,
+            "a lock failure must not leave the conversation stuck working"
+        );
+        assert!(
+            !store
+                .active
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key("blocked-lock")
+        );
+    }
+
+    #[test]
     fn stop_with_a_dead_session_releases_the_conversation() {
         let root = tempfile::tempdir().unwrap();
         let store = Store::at(root.path().join("chat"));
@@ -12979,6 +13161,170 @@ mod tests {
         let (events, _) = store.events(id, 0).unwrap();
         assert_eq!(events[0]["event"]["kind"], "thinking");
         assert_eq!(events[1]["event"]["delta"], "Finished");
+        assert_eq!(events.last().unwrap()["event"]["status"], "ok");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_final_result_settles_with_lingering_child_process_and_daemon_output() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::at(root.path().join("chat")));
+        let id = "agy-daemon-child";
+        conversation_for_receipts(&store, id);
+        store
+            .update(
+                id,
+                Update {
+                    backend: Some("agy".into()),
+                    ..Update::default()
+                },
+            )
+            .unwrap();
+        store.set_running(id, true).unwrap();
+        let (process, _witness) = tokenstat_pty::manager()
+            .spawn_piped_owned_checked(
+                &tokenstat_pty::Spawn {
+                    command: "/bin/sh".into(),
+                    args: vec![
+                        "-c".into(),
+                        concat!(
+                            "/bin/sleep 20 & ",
+                            "printf '%s\\n' ",
+                            "'{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"r1\",\"step_index\":2,\"state\":\"ACTIVE\",\"step_type\":\"tool\",\"tool_name\":\"run_command\",\"tool_info\":{\"parameters\":{\"CommandLine\":\"sleep 20\"}}}}' ",
+                            "'{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"r1\",\"step_index\":3,\"state\":\"DONE\",\"step_type\":\"agent_response\",\"text_delta\":\"Daemon up.\"}}' ",
+                            "'terminating 1 daemon task(s) on exit' ",
+                            "'{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"usage\":{\"input_tokens\":100,\"output_tokens\":20,\"cache_read_tokens\":50}}}'; ",
+                            "wait"
+                        )
+                        .into(),
+                    ],
+                    cwd: root.path().into(),
+                    workspace_id: None,
+                    hidden: true,
+                    rows: 24,
+                    cols: 120,
+                    no_color: true,
+                    dark: None,
+                    environment: Vec::new(),
+                },
+                || Ok(()),
+            )
+            .unwrap();
+        store
+            .active
+            .lock()
+            .unwrap()
+            .insert(id.into(), process.id.clone());
+        crate::presence::claim(id, "test");
+        let started = Instant::now();
+        Arc::clone(&store).drain(
+            id,
+            &crate::chat_inspection::Launch {
+                backend: "agy".into(),
+                requested_model: None,
+                revision: 0,
+                maintenance: false,
+            },
+            &process.id,
+            &root.path().join("raw.ndjson"),
+            &root.path().join("output"),
+            None,
+        );
+        crate::presence::release(id, "test");
+        store
+            .finish_turn(id, &process.id, None, || {}, || {})
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(!store.get(id).unwrap().running);
+        let (events, _) = store.events(id, 0).unwrap();
+        assert!(events.iter().any(|e| {
+            e["event"]["kind"] == "toolEnd"
+                && e["event"]["callId"] == "r1:2"
+                && e["event"]["ok"] == true
+        }));
+        assert!(events.iter().any(|e| {
+            e["event"]["kind"] == "usage"
+                && e["event"]["input"] == 100
+                && e["event"]["output"] == 20
+                && e["event"]["cacheRead"] == 50
+        }));
+        assert!(!events.iter().any(|e| {
+            e["event"]["kind"] == "text"
+                && e["event"]["delta"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("daemon task(s)"))
+        }));
+        assert_eq!(events.last().unwrap()["event"]["status"], "ok");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_final_result_with_nonzero_teardown_exit_stays_ok() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::at(root.path().join("chat")));
+        let id = "agy-teardown-exit";
+        conversation_for_receipts(&store, id);
+        store
+            .update(
+                id,
+                Update {
+                    backend: Some("agy".into()),
+                    ..Update::default()
+                },
+            )
+            .unwrap();
+        store.set_running(id, true).unwrap();
+        let (process, _witness) = tokenstat_pty::manager()
+            .spawn_piped_owned_checked(
+                &tokenstat_pty::Spawn {
+                    command: "/bin/sh".into(),
+                    args: vec![
+                        "-c".into(),
+                        concat!(
+                            "printf '%s\\n' ",
+                            "'{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"agent_response\",\"text_delta\":\"Done.\"}}' ",
+                            "'{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\"}}'; ",
+                            "exit 1"
+                        )
+                        .into(),
+                    ],
+                    cwd: root.path().into(),
+                    workspace_id: None,
+                    hidden: true,
+                    rows: 24,
+                    cols: 120,
+                    no_color: true,
+                    dark: None,
+                    environment: Vec::new(),
+                },
+                || Ok(()),
+            )
+            .unwrap();
+        store
+            .active
+            .lock()
+            .unwrap()
+            .insert(id.into(), process.id.clone());
+        crate::presence::claim(id, "test");
+        Arc::clone(&store).drain(
+            id,
+            &crate::chat_inspection::Launch {
+                backend: "agy".into(),
+                requested_model: None,
+                revision: 0,
+                maintenance: false,
+            },
+            &process.id,
+            &root.path().join("raw.ndjson"),
+            &root.path().join("output"),
+            None,
+        );
+        crate::presence::release(id, "test");
+        store
+            .finish_turn(id, &process.id, None, || {}, || {})
+            .unwrap();
+        assert!(!store.get(id).unwrap().running);
+        let (events, _) = store.events(id, 0).unwrap();
         assert_eq!(events.last().unwrap()["event"]["status"], "ok");
     }
 

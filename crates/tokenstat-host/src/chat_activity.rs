@@ -90,7 +90,7 @@ fn step_status(value: &Value) -> String {
     match value.as_str() {
         Some("pending" | "not_started") => "pending",
         Some("inProgress" | "in_progress") => "inProgress",
-        Some("completed" | "complete") => "completed",
+        Some("completed" | "complete" | "done") => "completed",
         _ => "unknown",
     }
     .into()
@@ -268,7 +268,7 @@ impl Activity {
                 )
             }
             "opencode" | "opencode2" => value["type"] == "tool_use",
-            "agy" => value["event"] == "step_update",
+            "agy" => matches!(value["event"].as_str(), Some("step_update" | "result")),
             "muse" => {
                 matches!(
                     value["payload_type"].as_str(),
@@ -790,31 +790,122 @@ impl Activity {
     }
 
     fn agy(&mut self, value: &Value) {
-        if value["event"] != "step_update" {
-            return;
-        }
-        let Some(agents) = value
-            .pointer("/step_update/subagent_info/subagents")
-            .and_then(Value::as_array)
-        else {
-            return;
-        };
-        self.partial |= agents.len() > AGENTS;
-        for agent in agents.iter().take(AGENTS) {
-            let Some(agent_id) = id(&agent["conversation_id"]) else {
-                continue;
-            };
+        match value["event"].as_str() {
+            Some("step_update") => {
+                let step = &value["step_update"];
+                let state = step["state"].as_str().unwrap_or("");
+                let step_type = step["step_type"].as_str().unwrap_or("");
+                let tool_name = step["tool_name"]
+                    .as_str()
+                    .or_else(|| step.pointer("/tool_info/name").and_then(Value::as_str))
+                    .unwrap_or("");
+                if step_type == "tool" && tool_name == "update_steps" && state != "ERROR" {
+                    if let Some(steps) = step.pointer("/tool_info/parameters/steps") {
+                        self.plan(steps, "title", "tool");
+                    }
+                    return;
+                }
+                if step_type == "tool" && tool_name == "manage_subagents" && state == "DONE" {
+                    let action = step
+                        .pointer("/tool_info/parameters/Action")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if action == "kill_all" {
+                        let none_killed = step
+                            .pointer("/tool_info/output")
+                            .and_then(Value::as_str)
+                            .is_some_and(|out| out.contains("No active subagents"));
+                        if !none_killed {
+                            for agent in &mut self.agents {
+                                if matches!(
+                                    agent.status.as_str(),
+                                    "pending" | "running" | "waiting"
+                                ) {
+                                    agent.status = "stopped".into();
+                                }
+                            }
+                        }
+                    } else if action == "kill"
+                        && let Some(ids) = step
+                            .pointer("/tool_info/parameters/ConversationIds")
+                            .and_then(Value::as_array)
+                    {
+                        let targets: Vec<_> = ids.iter().filter_map(id).collect();
+                        for agent in &mut self.agents {
+                            if targets.contains(&agent.id)
+                                && matches!(
+                                    agent.status.as_str(),
+                                    "pending" | "running" | "waiting"
+                                )
+                            {
+                                agent.status = "stopped".into();
+                            }
+                        }
+                    }
+                    return;
+                }
+                let Some(agents) = step
+                    .pointer("/subagent_info/subagents")
+                    .and_then(Value::as_array)
+                else {
+                    return;
+                };
+                let status = if state == "ERROR" {
+                    "failed"
+                } else if step_type == "subagent" || tool_name == "invoke_subagent" {
+                    "running"
+                } else {
+                    "unknown"
+                };
+                self.partial |= agents.len() > AGENTS;
+                for agent in agents.iter().take(AGENTS) {
+                    let Some(agent_id) = id(&agent["conversation_id"]) else {
+                        continue;
+                    };
 
-            self.agent(Agent {
-                id: agent_id,
-                name: text(&agent["type_name"], 160),
-                task: text(&agent["role"], 1200),
-                status: "unknown".into(),
-                model: None,
-                source: "agent".into(),
-            });
+                    self.agent(Agent {
+                        id: agent_id,
+                        name: text(&agent["type_name"], 160),
+                        task: text(&agent["role"], 1200)
+                            .or_else(|| text(&agent["initial_prompt"], 1200)),
+                        status: status.into(),
+                        model: None,
+                        source: "agent".into(),
+                    });
+                }
+                self.agents_reported = true;
+            }
+            Some("result") => {
+                if self.agents.is_empty() {
+                    return;
+                }
+                let result = value.get("result").unwrap_or(value);
+                let final_status = match result["status"].as_str() {
+                    Some(status)
+                        if ["success", "ok", "done", "completed"]
+                            .iter()
+                            .any(|ok| status.eq_ignore_ascii_case(ok)) =>
+                    {
+                        "completed"
+                    }
+                    Some(status)
+                        if ["cancelled", "canceled", "interrupted", "stopped"]
+                            .iter()
+                            .any(|stop| status.eq_ignore_ascii_case(stop)) =>
+                    {
+                        "stopped"
+                    }
+                    None if result["error"].is_null() => "completed",
+                    _ => "failed",
+                };
+                for agent in &mut self.agents {
+                    if matches!(agent.status.as_str(), "pending" | "running" | "waiting") {
+                        agent.status = final_status.into();
+                    }
+                }
+            }
+            _ => {}
         }
-        self.agents_reported = true;
     }
 
     fn muse(&mut self, value: &Value) {
@@ -1586,5 +1677,50 @@ mod tests {
             .expect("empty plan is still a report");
         assert!(snapshot.activity.plan_reported);
         assert_eq!(snapshot.activity.plan_source.as_deref(), Some("agent"));
+    }
+
+    #[test]
+    fn agy_tracks_update_steps_plans_and_subagent_lifecycle() {
+        let mut activity = Activity::default();
+        assert!(activity.observe(
+            "agy",
+            &json!({"event":"step_update","step_update":{"state":"DONE","step_type":"tool","tool_name":"update_steps","tool_info":{"parameters":{"steps":[{"title":"Inspect","status":"in_progress"},{"title":"Fix","status":"done"}]}}}})
+        ));
+        assert_eq!(activity.plan_source.as_deref(), Some("tool"));
+        assert_eq!(activity.plan.len(), 2);
+        assert_eq!(activity.plan[0].text, "Inspect");
+        assert_eq!(activity.plan[0].status, "inProgress");
+        assert_eq!(activity.plan[1].status, "completed");
+
+        assert!(activity.observe(
+            "agy",
+            &json!({"event":"step_update","step_update":{"state":"DONE","step_type":"subagent","tool_name":"invoke_subagent","subagent_info":{"subagents":[{"conversation_id":"sub-a","type_name":"research","role":"Reader A","log_uri":"private"}]}}})
+        ));
+        assert!(activity.observe(
+            "agy",
+            &json!({"event":"step_update","step_update":{"state":"DONE","step_type":"subagent","tool_name":"invoke_subagent","subagent_info":{"subagents":[{"conversation_id":"sub-b","type_name":"self","role":"Worker B"}]}}})
+        ));
+        assert_eq!(activity.agents[0].status, "running");
+        assert_eq!(activity.agents[1].status, "running");
+
+        assert!(activity.observe(
+            "agy",
+            &json!({"event":"step_update","step_update":{"state":"DONE","step_type":"tool","tool_name":"manage_subagents","tool_info":{"parameters":{"Action":"kill","ConversationIds":["sub-b"]},"output":"Successfully killed 1 subagent(s)"}}})
+        ));
+        assert_eq!(activity.agents[0].status, "running");
+        assert_eq!(activity.agents[1].status, "stopped");
+
+        assert!(!activity.observe(
+            "agy",
+            &json!({"event":"step_update","step_update":{"state":"DONE","step_type":"tool","tool_name":"manage_subagents","tool_info":{"parameters":{"Action":"kill_all"},"output":"No active subagents to kill."}}})
+        ));
+        assert_eq!(activity.agents[0].status, "running");
+
+        assert!(activity.observe(
+            "agy",
+            &json!({"event":"result","result":{"status":"SUCCESS"}})
+        ));
+        assert_eq!(activity.agents[0].status, "completed");
+        assert_eq!(activity.agents[1].status, "stopped");
     }
 }

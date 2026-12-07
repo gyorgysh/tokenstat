@@ -488,20 +488,34 @@ fn hook_report(
 }
 
 fn hook_result(flavor: &str, input: &Value) -> (String, bool, Option<String>) {
-    let present = |key: &str| input.get(key).filter(|value| !value.is_null());
-    let call_id = input
-        .get("tool_use_id")
-        .or_else(|| input.get("toolUseId"))
-        .or_else(|| input.get("call_id"))
-        .or_else(|| input.get("callId"))
-        .or_else(|| input.get("id"))
-        .or_else(|| input.get("stepIdx"))
-        .and_then(|id| match id {
-            Value::String(id) if !id.is_empty() => Some(id.to_owned()),
-            Value::Number(id) => Some(id.to_string()),
-            _ => None,
+    let present = |key: &str| {
+        input.get(key).filter(|value| {
+            !value.is_null() && !value.as_str().is_some_and(|s| s.trim().is_empty())
         })
-        .unwrap_or_else(|| format!("{flavor}-{}", std::process::id()));
+    };
+    let call_id = if flavor == "agy"
+        && let Some(conversation) = input
+            .get("conversationId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        && let Some(step) = input.get("stepIdx").and_then(Value::as_u64)
+    {
+        format!("{conversation}:{step}")
+    } else {
+        input
+            .get("tool_use_id")
+            .or_else(|| input.get("toolUseId"))
+            .or_else(|| input.get("call_id"))
+            .or_else(|| input.get("callId"))
+            .or_else(|| input.get("id"))
+            .or_else(|| input.get("stepIdx"))
+            .and_then(|id| match id {
+                Value::String(id) if !id.is_empty() => Some(id.to_owned()),
+                Value::Number(id) => Some(id.to_string()),
+                _ => None,
+            })
+            .unwrap_or_else(|| format!("{flavor}-{}", std::process::id()))
+    };
     let call_id = if flavor == "cursor" {
         tokenstat_host::chat_gate::cursor_call_id(&call_id)
             .unwrap_or(&call_id)
@@ -554,6 +568,7 @@ fn hook_tool(flavor: &str, input: &Value) -> (String, String, Option<String>) {
         .get("command")
         .or_else(|| detail.get("command_line"))
         .or_else(|| detail.get("commandLine"))
+        .or_else(|| detail.get("CommandLine"))
         .and_then(Value::as_str)
         .and_then(safe_shell_prefix);
     (verb, preview, shell_prefix)
@@ -941,13 +956,28 @@ mod tests {
             "toolCall": {"name": "run_command", "args": {"CommandLine": "git status --short"}},
             "error": "exit status 1"
         });
-        let (verb, preview, _) = hook_tool("agy", &input);
+        let (verb, preview, prefix) = hook_tool("agy", &input);
         assert_eq!(verb, "run_command");
         assert!(preview.contains("git status --short"));
+        assert_eq!(prefix.as_deref(), Some("git status"));
         let (call_id, ok, detail) = hook_result("agy", &input);
         assert_eq!(call_id, "19");
         assert!(!ok);
         assert_eq!(detail.as_deref(), Some("exit status 1"));
+
+        let success = json!({
+            "conversationId": "conv-1",
+            "stepIdx": 20,
+            "error": "",
+            "result": "Command exited with code 0.\n\nCommand output:\nHI"
+        });
+        let (call_id, ok, detail) = hook_result("agy", &success);
+        assert_eq!(call_id, "conv-1:20");
+        assert!(ok, "empty agy error string must not fail PostToolUse");
+        assert_eq!(
+            detail.as_deref(),
+            Some("Command exited with code 0.\n\nCommand output:\nHI")
+        );
     }
 
     #[cfg(unix)]

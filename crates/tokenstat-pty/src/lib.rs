@@ -1133,8 +1133,14 @@ impl Manager {
     /// Stop the process. Killing an already dead session is not an error.
     pub fn kill(&self, id: &str) -> Result<(), PtyError> {
         let s = self.get(id)?;
-        #[cfg(windows)]
+        #[cfg(any(unix, windows))]
         let hidden = s.info.lock().unwrap_or_else(PoisonError::into_inner).hidden;
+        #[cfg(unix)]
+        let piped = s
+            .master
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_none();
         let mut child = s.child.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(status) = child.try_wait()? {
             s.alive.store(false, Ordering::SeqCst);
@@ -1142,6 +1148,13 @@ impl Manager {
                 .store(status.exit_code() as i32, Ordering::SeqCst);
             s.buffer_space.notify_all();
             return Ok(());
+        }
+        #[cfg(unix)]
+        if hidden
+            && piped
+            && let Some(pid) = child.process_id()
+        {
+            kill_unix_process_group(pid);
         }
         #[cfg(windows)]
         if hidden
@@ -1175,6 +1188,25 @@ impl Manager {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(id);
         Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn kill_unix_process_group(pid: u32) {
+    let Ok(pid) = i32::try_from(pid) else {
+        return;
+    };
+    if pid <= 1 {
+        return;
+    }
+    unsafe extern "C" {
+        fn getpgid(pid: i32) -> i32;
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    unsafe {
+        if getpgid(pid) == pid {
+            let _ = kill(-pid, 9);
+        }
     }
 }
 
@@ -3373,6 +3405,44 @@ mod tests {
             .map(|i| !i.alive)
             .unwrap_or(false)));
         assert!(m.kill(&s.id).is_ok());
+        m.close(&s.id).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn killing_a_hidden_piped_session_retires_its_process_group() {
+        let m = Manager::new();
+        let (s, _witness) = m
+            .spawn_piped_owned_checked(
+                &Spawn {
+                    command: "/bin/sh".into(),
+                    args: vec!["-c".into(), "/bin/sleep 30 & echo ready; wait".into()],
+                    cwd: std::env::temp_dir(),
+                    workspace_id: None,
+                    hidden: true,
+                    rows: 24,
+                    cols: 80,
+                    no_color: true,
+                    dark: None,
+                    environment: Vec::new(),
+                },
+                || Ok(()),
+            )
+            .unwrap();
+        assert!(wait_for(|| {
+            m.read(&s.id, 0)
+                .map(|c| String::from_utf8_lossy(&c.bytes).contains("ready"))
+                .unwrap_or(false)
+        }));
+        m.kill(&s.id).unwrap();
+        assert!(wait_for(|| m
+            .info(&s.id)
+            .map(|i| !i.alive)
+            .unwrap_or(false)));
+        assert!(
+            wait_for(|| m.output_end_offset(&s.id).ok().flatten().is_some()),
+            "killing a hidden piped session must retire child processes holding the output pipe"
+        );
         m.close(&s.id).unwrap();
     }
 

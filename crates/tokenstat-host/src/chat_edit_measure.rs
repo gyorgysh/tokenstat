@@ -27,7 +27,7 @@ pub(crate) struct EditMeasure {
     known: HashMap<PathBuf, Contents>,
     root: PathBuf,
     index: Option<tokenstat_workspace::git::IndexSnapshot>,
-    open: HashMap<String, Vec<String>>,
+    open: HashMap<String, (Vec<String>, bool)>,
 }
 
 impl EditMeasure {
@@ -72,14 +72,22 @@ impl EditMeasure {
                     verb,
                     input,
                     ..
-                } if verb == "Edit" => {
+                } if matches!(verb.as_str(), "Edit" | "Write") => {
                     if let Some(paths) = reported_paths(input) {
-                        self.open.insert(call_id.clone(), paths);
+                        self.open.insert(call_id.clone(), (paths, verb == "Edit"));
                     }
                     Vec::new()
                 }
                 Event::ToolEnd { call_id, ok, .. } => match self.open.remove(call_id) {
-                    Some(paths) if *ok => self.measure(call_id, &paths),
+                    Some((paths, true)) if *ok => self.measure(call_id, &paths),
+                    Some((paths, false)) if *ok => {
+                        for reported in &paths {
+                            let path = self.resolve(reported);
+                            let after = read(&path).unwrap_or(Contents::Unknown);
+                            self.known.insert(path, after);
+                        }
+                        Vec::new()
+                    }
                     _ => Vec::new(),
                 },
                 _ => Vec::new(),
@@ -161,16 +169,42 @@ fn canonical(path: &Path) -> PathBuf {
     }
 }
 
+fn has_inline_edit(input: &Value) -> bool {
+    const OLD: &[&str] = &["old_string", "old_str", "OldString", "OldStr", "Target"];
+    const NEW: &[&str] = &[
+        "new_string",
+        "new_str",
+        "NewString",
+        "NewStr",
+        "Replacement",
+    ];
+    OLD.iter()
+        .any(|k| input.get(*k).and_then(Value::as_str).is_some())
+        && NEW
+            .iter()
+            .any(|k| input.get(*k).and_then(Value::as_str).is_some())
+}
+
 fn reported_paths(input: &Value) -> Option<Vec<String>> {
-    let paths: Vec<String> = input
-        .get("changes")?
-        .as_array()?
+    if has_inline_edit(input) {
+        return None;
+    }
+    if let Some(changes) = input.get("changes").and_then(Value::as_array) {
+        let paths: Vec<String> = changes
+            .iter()
+            .filter_map(|change| change.get("path").and_then(Value::as_str))
+            .filter(|path| !path.is_empty())
+            .map(str::to_string)
+            .collect();
+        if !paths.is_empty() {
+            return Some(paths);
+        }
+    }
+    ["Path", "path", "file_path", "filePath", "TargetFile"]
         .iter()
-        .filter_map(|change| change.get("path").and_then(Value::as_str))
+        .find_map(|key| input.get(*key).and_then(Value::as_str))
         .filter(|path| !path.is_empty())
-        .map(str::to_string)
-        .collect();
-    (!paths.is_empty()).then_some(paths)
+        .map(|path| vec![path.to_string()])
 }
 
 fn read(path: &Path) -> Option<Contents> {
@@ -520,16 +554,57 @@ mod tests {
 
     #[test]
     fn edits_that_carry_their_own_text_are_left_alone() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = repository();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "a\n").unwrap();
+        git(dir.path(), &["add", "."]);
         let mut measure = EditMeasure::start(dir.path());
+        std::fs::write(&file, "b\n").unwrap();
         let own = Event::ToolStart {
             call_id: "c1".into(),
             verb: "Edit".into(),
-            target: "a.txt".into(),
-            input: serde_json::json!({"file_path": "a.txt", "old_string": "a", "new_string": "b"}),
+            target: file.display().to_string(),
+            input: serde_json::json!({"file_path": file.display().to_string(), "old_string": "a", "new_string": "b"}),
         };
         let out = measure.observe(vec![own, end("c1")]);
         assert_eq!(out.len(), 2);
+    }
+
+    #[test]
+    fn measures_agy_path_only_edits_and_tracks_write_baselines() {
+        let dir = repository();
+        let existing = dir.path().join("existing.txt");
+        std::fs::write(&existing, "one\ntwo\n").unwrap();
+        git(dir.path(), &["add", "."]);
+        let mut measure = EditMeasure::start(dir.path());
+
+        let created = dir.path().join("created.txt");
+        std::fs::write(&created, "first\nsecond\n").unwrap();
+        let write_start = Event::ToolStart {
+            call_id: "w1".into(),
+            verb: "Write".into(),
+            target: created.display().to_string(),
+            input: serde_json::json!({"Path": created.display().to_string()}),
+        };
+        let write_out = measure.observe(vec![write_start, end("w1")]);
+        assert!(edit_counts(&write_out).is_empty());
+
+        std::fs::write(&created, "first\nsecond\nthird\n").unwrap();
+        std::fs::write(&existing, "one\nTWO\n").unwrap();
+        let edit_created = Event::ToolStart {
+            call_id: "e1".into(),
+            verb: "Edit".into(),
+            target: created.display().to_string(),
+            input: serde_json::json!({"Path": created.display().to_string()}),
+        };
+        let edit_existing = Event::ToolStart {
+            call_id: "e2".into(),
+            verb: "Edit".into(),
+            target: existing.display().to_string(),
+            input: serde_json::json!({"Path": existing.display().to_string()}),
+        };
+        let out = measure.observe(vec![edit_created, end("e1"), edit_existing, end("e2")]);
+        assert_eq!(edit_counts(&out), vec![(1, 0), (1, 1)]);
     }
 
     fn repository() -> tempfile::TempDir {

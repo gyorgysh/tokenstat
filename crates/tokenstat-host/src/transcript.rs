@@ -128,12 +128,11 @@ enum Piece {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AgyStop {
     Finished,
-    BackgroundStalled,
 }
 
 #[derive(Default)]
 struct AgyRun {
-    waiting: Option<Instant>,
+    waiting: bool,
     result: Option<(Instant, bool)>,
 }
 
@@ -141,27 +140,35 @@ impl AgyRun {
     fn observe(&mut self, value: &Value, now: Instant) {
         match value["event"].as_str() {
             Some("result") => {
-                self.waiting = None;
+                self.waiting = false;
                 self.result = Some((now, agy_result_succeeded(value)));
             }
-            Some("step_update") if self.waiting.is_some() && value["step_update"].is_object() => {
-                self.waiting = Some(now);
+            Some("step_update") if value["step_update"].is_object() => {
+                self.waiting = false;
             }
             _ => {}
         }
     }
 
     fn stop(&self, now: Instant) -> Option<AgyStop> {
-        // Give a finished CLI time to close, and only time out a live turn
-        // after Antigravity says its root is idle and progress then goes quiet.
-        if let Some((finished, _)) = self.result {
-            return (now.duration_since(finished) >= Duration::from_secs(3))
-                .then_some(AgyStop::Finished);
-        }
-        self.waiting
-            .filter(|since| now.duration_since(*since) >= Duration::from_secs(120))
-            .map(|_| AgyStop::BackgroundStalled)
+        let (finished, _) = self.result?;
+        (now.duration_since(finished) >= Duration::from_secs(3)).then_some(AgyStop::Finished)
     }
+
+    fn stop_overdue(&self, now: Instant) -> bool {
+        self.result
+            .is_some_and(|(finished, _)| now.duration_since(finished) >= Duration::from_secs(6))
+    }
+}
+
+fn agy_diagnostic(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("terminating ") else {
+        return false;
+    };
+    let Some(count) = rest.strip_suffix(" daemon task(s) on exit") else {
+        return false;
+    };
+    !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn agy_waiting_tasks(line: &str) -> Option<u32> {
@@ -243,6 +250,10 @@ impl Parser {
 
     pub(crate) fn agy_stop(&self, now: Instant) -> Option<AgyStop> {
         self.agy.stop(now)
+    }
+
+    pub(crate) fn agy_stop_overdue(&self, now: Instant) -> bool {
+        self.agy.stop_overdue(now)
     }
 
     pub(crate) fn agy_succeeded(&self) -> Option<bool> {
@@ -507,10 +518,15 @@ impl Parser {
             MuseAuthLine::Pass => {}
         }
         if !cleaned.starts_with('{') {
-            if self.backend == "agy" && agy_waiting_tasks(&cleaned).is_some() {
-                return Some(Piece::Block(
-                    "Antigravity is waiting for background tasks.".into(),
-                ));
+            if self.backend == "agy" {
+                if agy_waiting_tasks(&cleaned).is_some() {
+                    return Some(Piece::Block(
+                        "Antigravity is waiting for background tasks.".into(),
+                    ));
+                }
+                if agy_diagnostic(&cleaned) {
+                    return None;
+                }
             }
             if self.is_json_backend() && cleaned.contains("\"type\":") {
                 return None;
@@ -560,14 +576,19 @@ impl Parser {
             MuseAuthLine::Pass => {}
         }
         if !cleaned.starts_with('{') {
-            if self.backend == "agy" && agy_waiting_tasks(&cleaned).is_some() {
-                if self.agy.waiting.is_some() || self.agy.result.is_some() {
+            if self.backend == "agy" {
+                if agy_waiting_tasks(&cleaned).is_some() {
+                    if self.agy.waiting || self.agy.result.is_some() {
+                        return Vec::new();
+                    }
+                    self.agy.waiting = true;
+                    return self.take_events(vec![Event::Thinking {
+                        delta: "Antigravity is waiting for background tasks.".into(),
+                    }]);
+                }
+                if agy_diagnostic(&cleaned) {
                     return Vec::new();
                 }
-                self.agy.waiting = Some(Instant::now());
-                return self.take_events(vec![Event::Thinking {
-                    delta: "Antigravity is waiting for background tasks.".into(),
-                }]);
             }
             let events = if self.is_json_backend() && cleaned.contains("\"type\":") {
                 Vec::new()
@@ -863,7 +884,9 @@ impl Parser {
                     }
                 }
                 Event::Done { status, .. } => {
-                    let cancelled = matches!(status.as_str(), "cancelled" | "canceled" | "error");
+                    let cancelled = status.eq_ignore_ascii_case("cancelled")
+                        || status.eq_ignore_ascii_case("canceled")
+                        || status.eq_ignore_ascii_case("error");
                     out.extend(
                         self.close_open_tools(!cancelled, cancelled.then(|| status.clone())),
                     );
@@ -1154,12 +1177,18 @@ fn events_for_value(backend: &str, value: &Value) -> Vec<Event> {
 fn edit_event(call_id: &str, target: &str, input: &Value) -> Option<Event> {
     let old = lookup_string(
         input,
-        &["old_string", "old_str", "OldString", "OldStr"],
+        &["old_string", "old_str", "OldString", "OldStr", "Target"],
         true,
     )?;
     let new = lookup_string(
         input,
-        &["new_string", "new_str", "NewString", "NewStr"],
+        &[
+            "new_string",
+            "new_str",
+            "NewString",
+            "NewStr",
+            "Replacement",
+        ],
         true,
     )?;
     if old.is_empty() && new.is_empty() {
@@ -2316,6 +2345,74 @@ fn agy_result_succeeded(value: &Value) -> bool {
     )
 }
 
+fn agy_step_id(step: &Value) -> String {
+    let id = item_id(step);
+    match (
+        step["step_index"].as_u64(),
+        step["conversation_id"].as_str(),
+    ) {
+        (Some(index), Some(conversation)) if id == "tool" => {
+            format!("{conversation}:{index}")
+        }
+        _ => id,
+    }
+}
+
+fn agy_error_message(step: &Value) -> Option<String> {
+    step.pointer("/tool_info/error/message")
+        .and_then(Value::as_str)
+        .or_else(|| step.pointer("/tool_info/error").and_then(Value::as_str))
+        .or_else(|| step.pointer("/error/message").and_then(Value::as_str))
+        .or_else(|| step.get("error").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
+
+fn agy_tool_detail(step: &Value, state: &str) -> Option<String> {
+    if state == "ERROR" {
+        return agy_error_message(step);
+    }
+    step.pointer("/tool_info/output")
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .map(str::to_string)
+}
+
+fn agy_subagent_target(step: &Value) -> (String, Value) {
+    let first = step
+        .pointer("/subagent_info/subagents/0")
+        .filter(|v| v.is_object());
+    let role = first
+        .and_then(|agent| agent.get("role").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let type_name = first
+        .and_then(|agent| agent.get("type_name").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let prompt = first
+        .and_then(|agent| agent.get("initial_prompt").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let target = role
+        .or(type_name)
+        .or(prompt)
+        .map(|text| one_line(text, 160))
+        .unwrap_or_default();
+    let mut input = serde_json::Map::new();
+    if let Some(role) = role {
+        input.insert("role".into(), Value::String(role.into()));
+    }
+    if let Some(kind) = type_name {
+        input.insert("type_name".into(), Value::String(kind.into()));
+    }
+    if let Some(prompt) = prompt {
+        input.insert("prompt".into(), Value::String(one_line(prompt, 320)));
+    }
+    (target, Value::Object(input))
+}
+
 fn events_agy(value: &Value) -> Vec<Event> {
     match value.get("event").and_then(Value::as_str) {
         Some("init") => value
@@ -2335,16 +2432,7 @@ fn events_agy(value: &Value) -> Vec<Event> {
                     event_text(step.get("text_delta").and_then(Value::as_str))
                 }
                 Some("tool") => {
-                    let id = item_id(step);
-                    let id = match (
-                        step["step_index"].as_u64(),
-                        step["conversation_id"].as_str(),
-                    ) {
-                        (Some(index), Some(conversation)) if id == "tool" => {
-                            format!("{conversation}:{index}")
-                        }
-                        _ => id,
-                    };
+                    let id = agy_step_id(step);
                     let state = step
                         .get("state")
                         .and_then(Value::as_str)
@@ -2366,10 +2454,29 @@ fn events_agy(value: &Value) -> Vec<Event> {
                         vec![Event::ToolEnd {
                             call_id: id,
                             ok: state != "ERROR",
-                            detail: step
-                                .pointer("/tool_info/error")
-                                .and_then(Value::as_str)
-                                .map(str::to_string),
+                            detail: agy_tool_detail(step, state),
+                        }]
+                    }
+                }
+                Some("subagent") => {
+                    let id = agy_step_id(step);
+                    let state = step
+                        .get("state")
+                        .and_then(Value::as_str)
+                        .unwrap_or("ACTIVE");
+                    if state == "ACTIVE" {
+                        let (target, input) = agy_subagent_target(step);
+                        vec![Event::ToolStart {
+                            call_id: id,
+                            verb: "Subagent".into(),
+                            target,
+                            input,
+                        }]
+                    } else {
+                        vec![Event::ToolEnd {
+                            call_id: id,
+                            ok: state != "ERROR",
+                            detail: agy_error_message(step),
                         }]
                     }
                 }
@@ -2382,16 +2489,18 @@ fn events_agy(value: &Value) -> Vec<Event> {
                 .get("status")
                 .and_then(Value::as_str)
                 .unwrap_or("done");
+            let mut events = event_usage(result);
             if !agy_result_succeeded(value) {
-                event_failed(
+                events.extend(event_failed(
                     result
                         .get("error")
                         .and_then(Value::as_str)
                         .or_else(|| result.get("response").and_then(Value::as_str)),
-                )
+                ));
             } else {
-                vec![done(status, None)]
+                events.push(done(status, None));
             }
+            events
         }
         _ => Vec::new(),
     }
@@ -2474,6 +2583,7 @@ fn event_usage(value: &Value) -> Vec<Event> {
         output: output.unwrap_or(0),
         cache_read: usage
             .get("cache_read_input_tokens")
+            .or_else(|| usage.get("cache_read_tokens"))
             .or_else(|| usage.get("cached_input_tokens"))
             .or_else(|| usage.get("cacheReadTokens"))
             .and_then(Value::as_u64)
@@ -2481,6 +2591,7 @@ fn event_usage(value: &Value) -> Vec<Event> {
         cache_write: usage
             .get("cache_creation_input_tokens")
             .or_else(|| usage.get("cache_write_input_tokens"))
+            .or_else(|| usage.get("cache_write_tokens"))
             .or_else(|| usage.get("cacheWriteTokens"))
             .and_then(Value::as_u64)
             .unwrap_or(0),
@@ -2731,6 +2842,22 @@ fn render_agy(value: &serde_json::Value) -> Option<Piece> {
                     Some(Piece::Block(stamp(
                         event_timestamp(value).or_else(|| event_timestamp(step)),
                         format_tool(&display_verb(name), params),
+                    )))
+                }
+                "subagent" => {
+                    let state = step.get("state").and_then(|v| v.as_str()).unwrap_or("");
+                    if state != "ACTIVE" {
+                        return None;
+                    }
+                    let (target, _) = agy_subagent_target(step);
+                    let body = if target.is_empty() {
+                        "Subagent".into()
+                    } else {
+                        format!("Subagent {target}")
+                    };
+                    Some(Piece::Block(stamp(
+                        event_timestamp(value).or_else(|| event_timestamp(step)),
+                        body,
                     )))
                 }
                 "agent_response" => {
@@ -2989,12 +3116,18 @@ fn edit_snippet(input: Option<&serde_json::Value>) -> Option<String> {
     let value = input?;
     let old = lookup_string(
         value,
-        &["old_string", "old_str", "OldString", "OldStr"],
+        &["old_string", "old_str", "OldString", "OldStr", "Target"],
         true,
     )?;
     let new = lookup_string(
         value,
-        &["new_string", "new_str", "NewString", "NewStr"],
+        &[
+            "new_string",
+            "new_str",
+            "NewString",
+            "NewStr",
+            "Replacement",
+        ],
         true,
     )?;
     if old.is_empty() && new.is_empty() {
@@ -3122,8 +3255,10 @@ fn display_verb(name: &str) -> String {
         "glob" | "find_by_name" | "list_dir" | "list_directory" | "ls" => return "Glob".into(),
         "webfetch" | "web_fetch" | "read_url_content" | "fetch" => return "WebFetch".into(),
         "websearch" | "web_search" | "search_web" => return "WebSearch".into(),
-        "todowrite" | "todo_write" | "write_todos" => return "TodoWrite".into(),
-        "task" | "get_command_or_subagent_output" | "subagent" => return "Subagent".into(),
+        "todowrite" | "todo_write" | "write_todos" | "update_steps" => return "TodoWrite".into(),
+        "task" | "get_command_or_subagent_output" | "subagent" | "invoke_subagent" => {
+            return "Subagent".into();
+        }
         _ => {}
     }
     let leaf = name
@@ -3150,8 +3285,8 @@ fn display_verb(name: &str) -> String {
         "list_dir" | "list_directory" | "Glob" | "glob" | "find_by_name" => "Glob".into(),
         "WebFetch" | "web_fetch" | "read_url_content" => "WebFetch".into(),
         "WebSearch" | "web_search" | "search_web" => "WebSearch".into(),
-        "TodoWrite" | "todo_write" | "updateTodos" => "TodoWrite".into(),
-        "get_command_or_subagent_output" | "Task" | "task" => "Subagent".into(),
+        "TodoWrite" | "todo_write" | "updateTodos" | "update_steps" => "TodoWrite".into(),
+        "get_command_or_subagent_output" | "Task" | "task" | "invoke_subagent" => "Subagent".into(),
         other if other.contains('_') => other
             .split('_')
             .filter(|part| !part.is_empty())
@@ -5237,7 +5372,7 @@ mod tests {
     }
 
     #[test]
-    fn agy_idle_waits_for_real_progress_and_final_result_replaces_the_wait() {
+    fn agy_idle_never_kills_running_background_tasks_and_final_result_retires_lingering_cli() {
         let mut parser = Parser::new("agy");
         let idle = b"root agent idle; waiting up to 24h0m0s for 1 background task(s)\n";
         assert!(matches!(
@@ -5245,20 +5380,21 @@ mod tests {
             [Event::Thinking { .. }]
         ));
         assert!(parser.push_events(idle).is_empty());
-        let since = parser.agy.waiting.unwrap();
-        assert_eq!(parser.agy_stop(since + Duration::from_secs(119)), None);
-        assert_eq!(
-            parser.agy_stop(since + Duration::from_secs(120)),
-            Some(AgyStop::BackgroundStalled)
-        );
+        let now = Instant::now();
+        assert_eq!(parser.agy_stop(now + Duration::from_secs(600)), None);
 
-        let progress_at = since + Duration::from_secs(110);
         parser.agy.observe(
             &json!({"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"Still working"}}),
-            progress_at,
+            now + Duration::from_secs(110),
         );
-        assert_eq!(parser.agy_stop(since + Duration::from_secs(120)), None);
-        let result_at = since + Duration::from_secs(125);
+        assert!(!parser.agy.waiting);
+        assert!(matches!(
+            parser.push_events(idle).as_slice(),
+            [Event::Thinking { .. }]
+        ));
+        assert_eq!(parser.agy_stop(now + Duration::from_secs(600)), None);
+
+        let result_at = now + Duration::from_secs(125);
         parser.agy.observe(
             &json!({"event":"result","result":{"status":"SUCCESS"}}),
             result_at,
@@ -5291,6 +5427,80 @@ mod tests {
             events
                 .iter()
                 .any(|event| matches!(event, Event::Failed { text } if text == "Interrupted"))
+        );
+    }
+
+    #[test]
+    fn agy_handles_subagents_errors_usage_plans_and_daemon_diagnostics() {
+        let mut parser = Parser::new("agy");
+        let stream = [
+            json!({"event":"init","conversation_id":"root-1","init":{"model":"gemini-4-hydrogen-low","tools":["read_file","run_command"]}}).to_string(),
+            json!({"event":"step_update","step_update":{"conversation_id":"root-1","step_index":1,"state":"ACTIVE","step_type":"subagent","tool_name":"invoke_subagent","subagent_info":{"subagents":[{"type_name":"research","role":"Reader A","initial_prompt":"Read sample.txt"}]}}}).to_string(),
+            json!({"event":"step_update","step_update":{"conversation_id":"root-1","step_index":1,"state":"DONE","step_type":"subagent","tool_name":"invoke_subagent","subagent_info":{"subagents":[{"type_name":"research","role":"Reader A","conversation_id":"child-1"}]}}}).to_string(),
+            json!({"event":"step_update","step_update":{"conversation_id":"root-1","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"update_steps","tool_info":{"name":"update_steps","parameters":{"steps":[{"title":"Inspect","status":"in_progress"},{"title":"Verify","status":"pending"}]}}}}).to_string(),
+            json!({"event":"step_update","step_update":{"conversation_id":"root-1","step_index":2,"state":"DONE","step_type":"tool","tool_name":"update_steps","tool_info":{"name":"update_steps","parameters":{"steps":[{"title":"Inspect","status":"done"},{"title":"Verify","status":"done"}]},"output":"OK"}}}).to_string(),
+            json!({"event":"step_update","step_update":{"conversation_id":"root-1","step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/missing.txt"}}}}).to_string(),
+            json!({"event":"step_update","step_update":{"conversation_id":"root-1","step_index":3,"state":"ERROR","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/missing.txt"},"error":{"type":"TOOL_ERROR","message":"file does not exist"}}}}).to_string(),
+            json!({"event":"step_update","step_update":{"conversation_id":"root-1","step_index":4,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"sleep 30"}}}}).to_string(),
+            json!({"event":"step_update","step_update":{"conversation_id":"root-1","step_index":5,"state":"DONE","step_type":"agent_response","text_delta":"All set.","usage":{"input_tokens":2000,"output_tokens":40,"thinking_tokens":15,"cache_read_tokens":9000,"total_tokens":2040}}}).to_string(),
+            "terminating 1 daemon task(s) on exit".to_string(),
+            json!({"event":"result","result":{"conversation_id":"root-1","status":"SUCCESS","response":"All set.","usage":{"input_tokens":13000,"output_tokens":120,"thinking_tokens":50,"cache_read_tokens":9000,"total_tokens":13120}}}).to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        let events = parser.push_events(stream.as_bytes());
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::ToolStart { call_id, verb, target, .. }
+                if call_id == "root-1:1" && verb == "Subagent" && target == "Reader A"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::ToolEnd { call_id, ok: true, .. } if call_id == "root-1:1"
+        )));
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::ToolStart { call_id, .. } if call_id == "root-1:2")),
+            "update_steps should hide behind the structured plan event"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Plan { steps } if steps.len() == 2))
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::ToolEnd { call_id, ok: false, detail: Some(detail) }
+                if call_id == "root-1:3" && detail == "file does not exist"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::ToolEnd { call_id, ok: true, .. } if call_id == "root-1:4"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::Usage {
+                input: 13000,
+                output: 120,
+                cache_read: 9000,
+                cache_write: 0,
+                cost_usd: None
+            }
+        )));
+        let text: String = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Text { delta } => Some(delta.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "All set.");
+        let plain = feed("agy", &stream);
+        assert!(plain.contains("Subagent Reader A"), "{plain}");
+        assert!(
+            !plain.contains("terminating 1 daemon task(s) on exit"),
+            "{plain}"
         );
     }
 

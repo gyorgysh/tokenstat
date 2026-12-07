@@ -198,12 +198,30 @@ impl Snapshot {
                 .is_some_and(|v| v == "model_completed");
         let agy_init = backend == "agy" && value["event"] == "init";
         let grok_tools = backend == "grok" && kind == "available_commands";
+        let agy_usage = (backend == "agy"
+            && value["event"] == "step_update"
+            && value
+                .pointer("/step_update/step_type")
+                .and_then(Value::as_str)
+                == Some("agent_response")
+            && self.session_id.as_deref().is_none_or(|root| {
+                value
+                    .pointer("/step_update/conversation_id")
+                    .and_then(Value::as_str)
+                    .is_none_or(|cid| cid == root)
+            }))
+        .then(|| {
+            value
+                .pointer("/step_update/usage")
+                .filter(|usage| usage.is_object())
+        })
+        .flatten();
 
         let usage = match (backend, kind) {
             ("claude", "assistant") | ("cursor", "assistant") => value.pointer("/message/usage"),
             ("grok", "usage") => Some(value.get("usage").unwrap_or(value)),
             ("opencode" | "opencode2", "step_finish") => value.pointer("/part/tokens"),
-            _ => None,
+            _ => agy_usage,
         };
         let relevant = init
             || muse_model
@@ -264,6 +282,10 @@ impl Snapshot {
                 .pointer("/init/model")
                 .and_then(Value::as_str)
                 .and_then(name);
+            if let Some(tools) = value.pointer("/init/tools") {
+                self.inventory_partial |= oversized(tools, ITEMS);
+                self.tools = names(tools);
+            }
         }
         if kind == "tokenstat.context" {
             if let Some(model) = value["model"].as_str().and_then(name) {
@@ -316,7 +338,7 @@ impl Snapshot {
                 usage,
                 matches!(
                     backend,
-                    "claude" | "cursor" | "grok" | "opencode" | "opencode2"
+                    "claude" | "cursor" | "grok" | "opencode" | "opencode2" | "agy"
                 ),
             )
         {
@@ -326,7 +348,7 @@ impl Snapshot {
                 usage,
                 matches!(
                     backend,
-                    "claude" | "cursor" | "grok" | "opencode" | "opencode2"
+                    "claude" | "cursor" | "grok" | "opencode" | "opencode2" | "agy"
                 ),
             );
         }
@@ -904,5 +926,35 @@ mod tests {
         );
         assert_eq!(s.context_used, Some(2100));
         assert_eq!(s.context_window, Some(1000000));
+    }
+
+    #[test]
+    fn agy_init_tools_and_step_usage_populate_inspection() {
+        let mut parser = crate::transcript::Parser::new("agy");
+        let stream = [
+            json!({"event":"init","conversation_id":"root-conv","init":{"model":"gemini-4-hydrogen-low","tools":["run_command","read_file"]}}).to_string(),
+            json!({"event":"step_update","step_update":{"conversation_id":"root-conv","step_index":1,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":2341,"output_tokens":50,"thinking_tokens":20,"cache_read_tokens":9016,"total_tokens":2391}}}).to_string(),
+            json!({"event":"step_update","step_update":{"conversation_id":"child-conv","step_index":1,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":500,"output_tokens":10,"cache_read_tokens":0}}}).to_string(),
+            json!({"event":"result","result":{"conversation_id":"root-conv","status":"SUCCESS","usage":{"input_tokens":99999,"output_tokens":500,"cache_read_tokens":99999}}}).to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        parser.push_events(stream.as_bytes());
+        let snapshot = parser.take_inspection().unwrap();
+        assert_eq!(snapshot.model.as_deref(), Some("gemini-4-hydrogen-low"));
+        assert_eq!(
+            snapshot.tools,
+            Some(vec!["read_file".into(), "run_command".into()])
+        );
+        assert_eq!(snapshot.context_used, Some(11_357));
+        assert_eq!(snapshot.context_source.as_deref(), Some("lastInput"));
+        assert_eq!(
+            snapshot.context_breakdown,
+            Some(PromptBreakdown {
+                input: 2341,
+                cache_read: 9016,
+                cache_write: 0,
+            })
+        );
     }
 }

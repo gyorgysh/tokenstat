@@ -112,6 +112,29 @@ impl Collector {
                 }
             }
         } else {
+            if backend == "agy" && value["event"] == "step_update" {
+                let step = &value["step_update"];
+                if step["step_type"] == "tool"
+                    && step["state"] == "ACTIVE"
+                    && matches!(step["tool_name"].as_str(), Some("read_file" | "view_file"))
+                    && let Some(path) = step
+                        .pointer("/tool_info/parameters/Path")
+                        .or_else(|| step.pointer("/tool_info/parameters/path"))
+                        .or_else(|| step.pointer("/tool_info/parameters/AbsolutePath"))
+                        .and_then(Value::as_str)
+                    && let Some(call) = events.iter().find_map(|event| match event {
+                        Event::ToolStart { call_id, .. } => Some(call_id.as_str()),
+                        _ => None,
+                    })
+                    && self.reads.len() < IMAGE_COUNT
+                    && image_extension(Path::new(path))
+                    && path.len() <= 8192
+                    && !call.is_empty()
+                    && call.len() <= 512
+                {
+                    self.reads.insert(call.into(), path.into());
+                }
+            }
             if matches!(backend, "opencode" | "opencode2") {
                 let part = &value["part"];
                 if part["tool"] == "read"
@@ -551,5 +574,23 @@ mod tests {
             parser.take_images().is_empty(),
             "a shell command mentioning an image is not an image read"
         );
+    }
+
+    #[test]
+    fn agy_image_reads_are_collected_on_successful_tool_end() {
+        let mut parser = crate::transcript::Parser::new("agy");
+        let stream = [
+            json!({"event":"step_update","step_update":{"conversation_id":"root","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"parameters":{"Path":"chart.png"}}}}).to_string(),
+            json!({"event":"step_update","step_update":{"conversation_id":"root","step_index":2,"state":"DONE","step_type":"tool","tool_name":"read_file","tool_info":{"parameters":{"Path":"chart.png"}}}}).to_string(),
+            json!({"event":"step_update","step_update":{"conversation_id":"root","step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"parameters":{"Path":"missing.png"}}}}).to_string(),
+            json!({"event":"step_update","step_update":{"conversation_id":"root","step_index":3,"state":"ERROR","step_type":"tool","tool_name":"read_file","tool_info":{"parameters":{"Path":"missing.png"},"error":{"message":"not found"}}}}).to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        parser.push_events(stream.as_bytes());
+        let images = parser.take_images();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].call_id, "root:2");
+        assert!(matches!(&images[0].source, Source::File(path) if path == Path::new("chart.png")));
     }
 }
