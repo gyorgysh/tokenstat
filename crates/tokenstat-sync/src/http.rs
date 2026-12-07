@@ -4,12 +4,20 @@
 
 use std::sync::LazyLock;
 
+#[allow(
+    deprecated,
+    reason = "Keep the documented ring TLS provider on native clients"
+)]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 pub fn client_builder() -> reqwest::blocking::ClientBuilder {
     // reqwest 0.13 otherwise switches to platform certificate verification,
     // which requires Java initialization on Android. Keep the Mozilla trust
     // store and ring provider used before the upgrade on every native target.
     static ROOTS: LazyLock<Vec<reqwest::Certificate>> = LazyLock::new(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = ring_provider().install_default();
         webpki_root_certs::TLS_SERVER_ROOT_CERTS
             .iter()
             .map(|cert| {
@@ -52,17 +60,16 @@ pu9ARpZ69yEChDeUwA/7Ct6LHbCwpv8y9Yj7dWTEkAs=
     ];
 
     fn server() -> (String, std::thread::JoinHandle<()>) {
-        let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![CertificateDer::from_pem_slice(CERT.as_bytes()).unwrap()],
-            PrivateKeyDer::Pkcs8(KEY.to_vec().into()),
-        )
-        .unwrap();
+        let provider = std::sync::Arc::new(ring_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from_pem_slice(CERT.as_bytes()).unwrap()],
+                PrivateKeyDer::Pkcs8(KEY.to_vec().into()),
+            )
+            .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("https://{}", listener.local_addr().unwrap());
         let thread = std::thread::spawn(move || {
