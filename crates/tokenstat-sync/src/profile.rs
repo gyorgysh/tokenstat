@@ -1883,8 +1883,13 @@ pub fn cli_sync_schedule_active() -> bool {
     }
 }
 
-struct SyncLock {
-    _file: std::fs::File,
+struct SyncLock(std::fs::File);
+
+impl Drop for SyncLock {
+    fn drop(&mut self) {
+        // A fork can transiently inherit the descriptor before close-on-exec.
+        let _ = self.0.unlock();
+    }
 }
 fn try_sync_lock() -> Result<Option<SyncLock>, ProfileError> {
     let dir = tokenstat_paths::data_dir()
@@ -1903,7 +1908,7 @@ fn try_sync_lock_at(path: &std::path::Path) -> Result<Option<SyncLock>, ProfileE
         .truncate(false)
         .open(path)?;
     match file.try_lock() {
-        Ok(()) => Ok(Some(SyncLock { _file: file })),
+        Ok(()) => Ok(Some(SyncLock(file))),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
     }
@@ -2073,9 +2078,12 @@ mod tests {
         let path = dir.path().join("sync.lock");
         let held = try_sync_lock_at(&path).unwrap().unwrap();
         assert!(try_sync_lock_at(&path).unwrap().is_none());
+        // Keep an inherited handle alive across the end of the sync.
+        let inherited = held.0.try_clone().unwrap();
         drop(held);
         assert!(path.exists());
         assert!(try_sync_lock_at(&path).unwrap().is_some());
+        drop(inherited);
     }
 
     #[test]
