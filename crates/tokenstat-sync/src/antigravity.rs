@@ -11,9 +11,9 @@
 //!    on loopback, pulls generator metadata over Connect-RPC, and writes JSONL
 //!    under the tokenstat data dir for core to ingest.
 //! 3. **Plan limits** come from the running language server, or else from
-//!    `agy -p /usage --output-format json`, the same groups the interactive
-//!    `/usage` command shows. agy holds the login, tokenstat only parses the
-//!    answer.
+//!    `agy usage --json` (falling back to `agy -p /usage --output-format json`
+//!    on older builds), the same groups the interactive `/usage` command shows.
+//!    agy holds the login, tokenstat only parses the answer.
 
 use std::fs;
 use std::time::Duration;
@@ -26,7 +26,8 @@ use tokenstat_core::sources::antigravity_cache;
 use crate::FetchReport;
 use crate::antigravity_ide;
 
-const CLI_TIMEOUT: Duration = Duration::from_secs(45);
+const CLI_USAGE_TIMEOUT: Duration = Duration::from_secs(20);
+const CLI_LEGACY_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Plan limits for Home: running IDE first, then `agy /usage`.
 ///
@@ -89,21 +90,32 @@ pub fn models_finished(ok: bool) {
 
 fn cli_usage() -> Option<ProviderLimits> {
     let program = crate::vendor_cli::program("agy", AGY_DIRS)?;
-    let raw = crate::vendor_cli::run(
-        &program,
-        &[
-            "-p",
-            "/usage",
-            "--output-format",
-            "json",
-            "--print-timeout",
-            "30s",
-        ],
-        AGY_DIRS,
-        CLI_TIMEOUT,
-    )?;
-    let value: Value = serde_json::from_str(raw.trim()).ok()?;
-    cli_usage_reading(&value)
+    for (args, timeout) in [
+        (["usage", "--json"].as_slice(), CLI_USAGE_TIMEOUT),
+        (
+            [
+                "-p",
+                "/usage",
+                "--output-format",
+                "json",
+                "--print-timeout",
+                "30s",
+            ]
+            .as_slice(),
+            CLI_LEGACY_TIMEOUT,
+        ),
+    ] {
+        let Some(raw) = crate::vendor_cli::run(&program, args, AGY_DIRS, timeout) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(raw.trim()) else {
+            continue;
+        };
+        if let Some(reading) = cli_usage_reading(&value) {
+            return Some(reading);
+        }
+    }
+    None
 }
 
 /// Where agy's Windows installer puts it, beside the shared defaults.
@@ -113,14 +125,21 @@ const AGY_DIRS: &[&str] = &["AppData/Local/Programs/agy"];
 const AGY_DIRS: &[&str] = &[];
 
 fn cli_usage_reading(value: &Value) -> Option<ProviderLimits> {
-    if value.get("status").and_then(Value::as_str) != Some("SUCCESS") {
+    if let Some(status) = value.get("status").and_then(Value::as_str)
+        && status != "SUCCESS"
+    {
         return None;
     }
-    let command = value.get("command")?;
-    if command.get("name").and_then(Value::as_str) != Some("usage") {
+    let data = if let Some(command) = value.get("command") {
+        if command.get("name").and_then(Value::as_str) != Some("usage") {
+            return None;
+        }
+        command.get("data").unwrap_or(command)
+    } else if value.get("groups").is_some() {
+        value
+    } else {
         return None;
-    }
-    let data = command.get("data").unwrap_or(command);
+    };
     let windows = antigravity_ide::quota_summary_windows(data);
     if windows.is_empty() {
         return None;
@@ -238,16 +257,38 @@ mod tests {
                             {"window": "weekly", "remaining_fraction": 0.5, "reset_time": "2026-11-30T01:00:00Z"},
                             {"window": "5h", "remaining_fraction": 0.97, "reset_time": "2026-11-25T23:30:00Z"}
                         ]
+                    }, {
+                        "name": "Claude and GPT models",
+                        "buckets": [
+                            {"window": "weekly", "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z"}
+                        ]
                     }]
                 }
             }
         });
         let limits = cli_usage_reading(&raw).unwrap();
-        assert_eq!(limits.windows.len(), 2);
+        assert_eq!(limits.windows.len(), 3);
         assert_eq!(limits.windows[0].label, "Gemini Models · weekly");
         assert_eq!(limits.windows[0].percent, 50.0);
         assert_eq!(limits.windows[1].label, "Gemini Models · 5-hour");
         assert!((limits.windows[1].percent - 3.0).abs() < 1e-9);
+        assert_eq!(limits.windows[2].label, "Claude and GPT models · weekly");
+        assert_eq!(limits.windows[2].percent, 0.0);
+        assert_eq!(limits.windows[2].resets_at_ms, None);
+
+        let bare = serde_json::json!({
+            "groups": [{
+                "name": "Gemini Models",
+                "buckets": [{"window": "weekly", "remaining_fraction": 0.75, "reset_time": "2026-12-14T17:43:11Z"}]
+            }]
+        });
+        let bare_limits = cli_usage_reading(&bare).unwrap();
+        assert_eq!(bare_limits.windows.len(), 1);
+        assert_eq!(bare_limits.windows[0].percent, 25.0);
+
+        let error =
+            serde_json::json!({"status": "ERROR", "command": {"name": "usage", "data": bare}});
+        assert!(cli_usage_reading(&error).is_none());
     }
 
     #[test]

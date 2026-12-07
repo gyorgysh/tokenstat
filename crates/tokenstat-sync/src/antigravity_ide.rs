@@ -201,7 +201,8 @@ pub(crate) fn quota_summary_windows(response: &Value) -> Vec<UsageWindow> {
                 .or_else(|| bucket.get("reset_time"))
                 .and_then(Value::as_str)
                 .and_then(|raw| raw.parse::<jiff::Timestamp>().ok())
-                .map(|timestamp| timestamp.as_millisecond());
+                .map(|timestamp| timestamp.as_millisecond())
+                .filter(|ms| *ms > 0);
             windows.push(UsageWindow {
                 label: format!("{name} · {window}"),
                 scope: None,
@@ -267,7 +268,8 @@ fn collect_quota_windows(
             .get("resetTime")
             .and_then(Value::as_str)
             .and_then(|raw| raw.parse::<jiff::Timestamp>().ok())
-            .map(|timestamp| timestamp.as_millisecond());
+            .map(|timestamp| timestamp.as_millisecond())
+            .filter(|ms| *ms > 0);
         let window = if argon
             || resets_at_ms.is_some_and(|reset| reset - observed_at_ms > 10 * 60 * 60 * 1000)
         {
