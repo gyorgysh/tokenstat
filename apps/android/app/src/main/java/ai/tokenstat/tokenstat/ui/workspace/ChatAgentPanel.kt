@@ -667,7 +667,9 @@ internal fun ChatAgentRowMark(value: ChatAgentChoice) {
 
 internal fun agentVersionLine(row: JsonObject, checked: Boolean): String = listOfNotNull(
     row.str("version")?.let { L10n.text("common.agent_updates.version", it) },
-    row.str("latest")?.takeIf { row.bol("updateAvailable") }?.let { L10n.text("common.agent_updates.available", it) },
+    row.str("latest")?.takeIf { row.bol("updateAvailable") }?.let { latest ->
+        L10n.text("common.agent_updates.available", listOfNotNull(row.str("upgradeTarget"), latest).joinToString(" "))
+    },
     L10n.text("common.agent_updates.up_to_date").takeIf { checked && row["updateAvailable"] != null && !row.bol("updateAvailable") },
     L10n.text("common.agent_updates.unknown_latest").takeIf { checked && !row.bol("canCheck") },
     row.str("error")?.let { L10n.text("common.agent_updates.check_failed", it) },

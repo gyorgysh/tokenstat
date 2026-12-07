@@ -1359,6 +1359,7 @@ struct AgentUpdateRow: Codable, Sendable, Hashable, Identifiable {
     var name: String?
     var version: String?
     var latest: String?
+    var upgradeTarget: String?
     var updateAvailable: Bool?
     var canUpdate: Bool
     var canCheck: Bool

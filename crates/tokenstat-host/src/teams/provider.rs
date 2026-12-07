@@ -160,8 +160,12 @@ pub(super) fn program(
             "Codex needs its existing file-based CLI sign-in or OPENAI_API_KEY for an isolated Team run. Keyring-only Codex sign-ins are not supported here yet.",
         ));
     }
-    let executable = crate::launcher::resolve_command(executable(backend).ok_or_else(missing)?)
-        .ok_or_else(missing)?;
+    let command = executable(backend).ok_or_else(missing)?;
+    let executable = if backend == "cursor" {
+        crate::launcher::backend_command(backend, command)?
+    } else {
+        crate::launcher::resolve_command(command).ok_or_else(missing)?
+    };
 
     let args = match backend {
         "claude" => vec!["--version".into()],

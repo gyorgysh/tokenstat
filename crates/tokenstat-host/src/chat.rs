@@ -2192,7 +2192,7 @@ impl Store {
         let manager = tokenstat_pty::manager();
         let info = manager
             .spawn(&tokenstat_pty::Spawn {
-                command: crate::launcher::spawn_command(&argv[0]),
+                command: crate::launcher::backend_command(backend, &argv[0])?,
                 args: argv[1..].to_vec(),
                 cwd,
                 workspace_id: None,
@@ -4017,15 +4017,24 @@ impl Store {
         if !routing_continuation && !compact {
             chat = self.router_return_locked(id, chat)?;
         }
-        if crate::launcher::profile_installed(launcher_profile_id(&chat.backend)) == Some(false) {
-            return Err(DispatchError::new(
-                "agent_not_installed",
-                format!(
-                    "{} is not installed on this host. Set it up or choose another agent. Your draft stays on your device.",
-                    chat.backend
-                ),
-            ));
-        }
+        let cursor_command = if chat.backend == "cursor" {
+            Some(
+                crate::launcher::backend_command("cursor", "cursor-agent")
+                    .map_err(|error| DispatchError::new("agent_migration_required", error))?,
+            )
+        } else {
+            if crate::launcher::profile_installed(launcher_profile_id(&chat.backend)) == Some(false)
+            {
+                return Err(DispatchError::new(
+                    "agent_not_installed",
+                    format!(
+                        "{} is not installed on this host. Set it up or choose another agent. Your draft stays on your device.",
+                        chat.backend
+                    ),
+                ));
+            }
+            None
+        };
         if attachment_ids.len() > 20 {
             return Err("a message can include up to 20 files".into());
         }
@@ -4343,6 +4352,9 @@ impl Store {
             current.branch = branch;
             Ok(current.send_revision)
         })?;
+        let spawn_argv = live_speed.as_ref().map_or(&argv, |live| &live.argv);
+        let command =
+            cursor_command.unwrap_or_else(|| crate::launcher::spawn_command(&spawn_argv[0]));
         let accepted_at = now_ms();
         if let Some(key) = &receipt_key {
             self.write_receipt(
@@ -4369,12 +4381,11 @@ impl Store {
             }
             return Err(error);
         }
-        let spawn_argv = live_speed.as_ref().map_or(&argv, |live| &live.argv);
         tokenstat_sync::push::begin_activity(id, activity_revision);
         let info = match writer
             .spawn_piped_removing_env(
                 &tokenstat_pty::Spawn {
-                    command: crate::launcher::spawn_command(&spawn_argv[0]),
+                    command,
                     args: spawn_argv[1..].to_vec(),
                     cwd: workspace.path,
                     workspace_id: Some(chat.workspace_id.clone()),
@@ -6868,7 +6879,11 @@ pub fn backends(force: bool) -> Vec<Value> {
                     .as_str()
                     .and_then(crate::agent_updates::cached)
                 {
-                    backend["updateAvailable"] = json!(row["updateAvailable"] == true);
+                    // Cursor's channel switch uses the updater in agent settings. It
+                    // cannot automatically send a draft on a different chat backend.
+                    if id != "cursor" {
+                        backend["updateAvailable"] = json!(row["updateAvailable"] == true);
+                    }
                     backend["latestVersion"] = row["latest"].clone();
                     backend["installedVersion"] = row["version"].clone();
                 }
@@ -15447,12 +15462,13 @@ mod tests {
             .find(|backend| backend["id"] == "grok")
             .expect("grok");
         assert_eq!(grok["gateTier"], "full");
-        assert_eq!(grok["label"], "Grok");
+        assert_eq!(grok["label"], "Grok Build");
         let cursor = rows
             .iter()
             .find(|backend| backend["id"] == "cursor")
             .expect("cursor");
         assert_eq!(cursor["gateTier"], "full");
+        assert_eq!(cursor["label"], "Cursor (legacy)");
         let claude = rows
             .iter()
             .find(|backend| backend["id"] == "claude")
@@ -15572,6 +15588,74 @@ mod tests {
             .expect("a returning backend must be brought up to date");
         assert!(returned.brief.contains("The retry is in place"));
         assert!(returned.announce);
+    }
+
+    #[test]
+    fn cursor_history_and_native_resume_survive_switching_to_grok_build() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::at(root.path().join("chat"));
+        let id = "cursor-to-grok";
+        conversation_for_receipts(&store, id);
+        store
+            .edit_conversation(id, |chat| {
+                chat.backend = "cursor".into();
+                chat.resume_token = Some("cursor-native".into());
+                Ok(())
+            })
+            .unwrap();
+        store
+            .append(
+                id,
+                &StoredEvent::User {
+                    steer: false,
+                    text: "Preserve this request".into(),
+                    at_ms: 1,
+                },
+            )
+            .unwrap();
+        store
+            .append(
+                id,
+                &StoredEvent::Agent {
+                    event: Event::Text {
+                        delta: "Preserve this answer".into(),
+                    },
+                    backend: "cursor".into(),
+                    at_ms: 2,
+                },
+            )
+            .unwrap();
+
+        let migrated = store
+            .update(
+                id,
+                Update {
+                    backend: Some("grok".into()),
+                    ..Update::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(migrated.id, id);
+        assert_eq!(migrated.resume_token, None);
+        assert_eq!(
+            migrated.resume_tokens.get("cursor").map(String::as_str),
+            Some("cursor-native")
+        );
+        let handover = store.handover(&migrated).unwrap().unwrap();
+        assert!(handover.brief.contains("Preserve this request"));
+        assert!(handover.brief.contains("Preserve this answer"));
+        assert!(handover.announce);
+
+        let returned = store
+            .update(
+                id,
+                Update {
+                    backend: Some("cursor".into()),
+                    ..Update::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(returned.resume_token.as_deref(), Some("cursor-native"));
     }
 
     #[test]

@@ -1173,9 +1173,10 @@ struct ChatAgentPanel: View {
 
     @ViewBuilder
     private func versionLine(_ row: AgentUpdateRow) -> some View {
+        let latest = row.latest.map { [row.upgradeTarget, $0].compactMap { $0 }.joined(separator: " ") }
         let parts: [String] = [
             row.version.map { L10n.text("common.agent_updates.version", $0) },
-            row.updateAvailable == true ? row.latest.map { L10n.text("common.agent_updates.available", $0) } : nil,
+            row.updateAvailable == true ? latest.map { L10n.text("common.agent_updates.available", $0) } : nil,
             checkedUpdates && row.updateAvailable == false ? L10n.text("common.agent_updates.up_to_date") : nil,
             checkedUpdates && !row.canCheck ? L10n.text("common.agent_updates.unknown_latest") : nil,
             row.error.map { L10n.text("common.agent_updates.check_failed", $0) },
@@ -1196,7 +1197,7 @@ struct ChatAgentPanel: View {
     private var behind: [AgentUpdateRow] {
         model.backends.compactMap { backend in
             guard backend.installed != false, let id = backend.launcherID, let row = versions[id],
-                  row.canUpdate, row.updateAvailable == true, !row.busy else { return nil }
+                  row.upgradeTarget == nil, row.canUpdate, row.updateAvailable == true, !row.busy else { return nil }
             return row
         }
     }

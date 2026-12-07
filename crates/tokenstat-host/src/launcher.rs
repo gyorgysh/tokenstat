@@ -119,8 +119,8 @@ const PROFILES: &[Profile] = &[
         bypass_args: &["--permission-mode", "bypassPermissions"],
         harness_id: Some("grok"),
         symbol: None,
-        install_command: Some("curl -fsSL https://x.ai/cli/install.sh | bash"),
-        install_command_windows: Some("irm https://x.ai/cli/install.ps1 | iex"),
+        install_command: Some("curl -fsSL https://x.ai/cli/unified/install.sh | bash"),
+        install_command_windows: Some("irm https://x.ai/cli/unified/install.ps1 | iex"),
         install_dirs: &[".grok/bin"],
         open_url: None,
     },
@@ -233,8 +233,8 @@ const PROFILES: &[Profile] = &[
     },
     Profile {
         id: "cursor_agent",
-        name: "Cursor Agent",
-        command: "agent",
+        name: "Cursor Agent (legacy)",
+        command: "cursor-agent",
         args: &[],
         bypass_args: &[],
         harness_id: Some("cursor"),
@@ -1290,6 +1290,7 @@ fn resolve_profile(profile: &Profile, path: &[String], home: &Path) -> Option<St
 fn command_names(profile: &Profile) -> impl Iterator<Item = &'static str> {
     let extra: &[&str] = match profile.id {
         "kilo" => &["kilo"],
+        "cursor_agent" => &["agent"],
         _ => &[],
     };
     std::iter::once(profile.command).chain(extra.iter().copied())
@@ -1312,6 +1313,18 @@ fn command_names(profile: &Profile) -> impl Iterator<Item = &'static str> {
 /// still be spawnable, and the failure it produces then is the pty's own.
 pub(crate) fn spawn_command(command: &str) -> String {
     resolve_command(command).unwrap_or_else(|| command.to_string())
+}
+
+/// Keep historic Cursor chats on their own stream and approval contract.
+pub(crate) fn backend_command(backend: &str, command: &str) -> Result<String, String> {
+    if backend != "cursor" {
+        return Ok(spawn_command(command));
+    }
+    let command = resolved_command("cursor_agent").ok_or(
+        "The legacy Cursor CLI is unavailable. Choose Grok Build to continue with the saved chat history.",
+    )?;
+    crate::agent_updates::check_cursor_launch(&command)?;
+    Ok(command)
 }
 
 pub(crate) fn resolve_command(command: &str) -> Option<String> {

@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use tokenstat_sync::agent_versions::{self, LatestSource};
 
+const BUILD_FEED: LatestSource = LatestSource::Text("https://x.ai/cli/unified/latest");
+
 #[derive(Clone, Debug, PartialEq)]
 enum Via {
     Own(&'static [&'static str]),
@@ -39,10 +41,7 @@ fn plan(id: &str) -> Option<Plan> {
             )),
             Via::Own(&["upgrade"]),
         ),
-        "grok" => (
-            Some(LatestSource::Text("https://x.ai/cli/stable")),
-            Via::Own(&["update"]),
-        ),
+        "grok" | "cursor_agent" => (Some(BUILD_FEED), Via::Own(&["update"])),
         "copilot" => (
             Some(LatestSource::Npm("@github/copilot")),
             Via::Own(&["update"]),
@@ -69,13 +68,6 @@ fn plan(id: &str) -> Option<Plan> {
                     "/version",
                 )
             }),
-            Via::Own(&["update"]),
-        ),
-        "cursor_agent" => (
-            Some(LatestSource::ScriptMarker(
-                "https://cursor.com/install",
-                "downloads.cursor.com/lab/",
-            )),
             Via::Own(&["update"]),
         ),
         "hermes" => (
@@ -148,7 +140,7 @@ fn version_in(banner: &str) -> Option<String> {
 
 fn numbers(version: &str) -> Vec<u64> {
     version
-        .split('-')
+        .split(['-', '+'])
         .next()
         .unwrap_or("")
         .split('.')
@@ -168,6 +160,122 @@ fn newer(latest: &str, installed: &str) -> bool {
         }
     }
     false
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BuildCli {
+    LegacyGrok,
+    Unified,
+    LegacyCursor,
+}
+
+impl BuildCli {
+    fn version(version: &str) -> Option<Self> {
+        let mut parts = version.split(['-', '+']).next()?.split('.');
+        let major = parts.next()?.parse::<u32>().ok()?;
+        let minor = parts.next()?.parse::<u32>().ok()?;
+        let patch = parts.next()?.parse::<u32>().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        match major {
+            1 => Some(Self::LegacyGrok),
+            2..=99 => Some(Self::Unified),
+            2024..=2099 if (1..=12).contains(&minor) && (1..=31).contains(&patch) => {
+                Some(Self::LegacyCursor)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn build_cli_version(command: &str) -> Option<String> {
+    let output = crate::agent_models::run_cli_probe(
+        command,
+        &["--version"],
+        Duration::from_secs(3),
+        64 * 1024,
+        None,
+        &[],
+    )?;
+    if !output.success {
+        return None;
+    }
+    build_version_in(&format!("{}\n{}", output.stdout, output.stderr))
+}
+
+fn build_version_in(banner: &str) -> Option<String> {
+    fn parse(word: &str) -> Option<(BuildCli, &str)> {
+        let word = word.strip_prefix('v').unwrap_or(word);
+        if !plausible_version(word) {
+            return None;
+        }
+        Some((BuildCli::version(word)?, word))
+    }
+
+    let mut lines = banner.lines().map(str::trim);
+    // A branded version banner takes precedence over a bare date in diagnostics.
+    lines
+        .clone()
+        .find_map(|line| {
+            if let Some(rest) = line.strip_prefix("grok ") {
+                let (cli, word) = parse(rest.split_whitespace().next()?)?;
+                return (cli != BuildCli::LegacyCursor).then_some(word);
+            }
+            let rest = ["cursor-agent ", "Cursor Agent ", "Cursor CLI "]
+                .iter()
+                .find_map(|prefix| line.strip_prefix(prefix))?;
+            parse(rest.split_whitespace().next()?).map(|(_, word)| word)
+        })
+        .or_else(|| lines.find_map(|line| parse(line).map(|(_, word)| word)))
+        .map(str::to_owned)
+}
+
+pub(crate) fn check_cursor_launch(command: &str) -> Result<(), String> {
+    match build_cli_version(command).as_deref().and_then(BuildCli::version) {
+        Some(BuildCli::LegacyCursor) => Ok(()),
+        Some(BuildCli::Unified | BuildCli::LegacyGrok) => Err(
+            "This Cursor command now runs Grok Build. Choose Grok Build to continue. In an existing chat, change the agent in Setup to carry over the saved history.".into(),
+        ),
+        None => Err(
+            "Tokenstat could not verify the legacy Cursor CLI. Check cursor-agent --version or choose Grok Build. Your saved chats are still available.".into(),
+        ),
+    }
+}
+
+fn build_cli(id: &str) -> bool {
+    matches!(id, "grok" | "cursor_agent")
+}
+
+fn eligible_latest(id: &str, latest: &str) -> bool {
+    plausible_version(latest)
+        && (!build_cli(id) || BuildCli::version(latest) == Some(BuildCli::Unified))
+}
+
+fn update_available(id: &str, latest: &str, installed: &str) -> bool {
+    eligible_latest(id, latest)
+        && if id == "cursor_agent" {
+            BuildCli::version(installed) == Some(BuildCli::LegacyCursor)
+        } else {
+            newer(latest, installed)
+        }
+}
+
+fn build_update_args(id: &str, installed: Option<&str>) -> Option<&'static [&'static str]> {
+    match (id, installed.and_then(BuildCli::version)) {
+        ("grok", Some(BuildCli::LegacyGrok)) => Some(&["update", "--channel", "unified"]),
+        ("grok", Some(BuildCli::Unified)) => Some(&["update"]),
+        ("cursor_agent", Some(BuildCli::LegacyCursor)) => Some(&["update", "--channel", "grok"]),
+        _ => None,
+    }
+}
+
+fn busy(id: &str) -> bool {
+    if build_cli(id) {
+        crate::chat::agent_busy("grok") || crate::chat::agent_busy("cursor_agent")
+    } else {
+        crate::chat::agent_busy(id)
+    }
 }
 
 fn installed_version(command: &str) -> Option<String> {
@@ -221,7 +329,10 @@ fn package_version(command: &str, package: &str) -> Option<String> {
     None
 }
 
-fn version_of(plan: &Plan, command: &str) -> Option<String> {
+fn version_of(id: &str, plan: &Plan, command: &str) -> Option<String> {
+    if build_cli(id) {
+        return build_cli_version(command);
+    }
     package_of(plan)
         .and_then(|package| package_version(command, package))
         .or_else(|| installed_version(command))
@@ -261,26 +372,34 @@ fn stamp(command: &str) -> Option<String> {
 fn row(id: &'static str, check: bool) -> Option<Value> {
     let plan = plan(id)?;
     let command = crate::launcher::resolved_command(id)?;
-    let version = version_of(&plan, &command);
+    let version = version_of(id, &plan, &command);
+    let can_update = !build_cli(id) || build_update_args(id, version.as_deref()).is_some();
     let mut value = json!({
         "id": id,
         "name": crate::launcher::profile_name(id),
         "version": version,
-        "canUpdate": true,
-        "canCheck": plan.latest.is_some(),
-        "busy": crate::chat::agent_busy(id),
+        "canUpdate": can_update,
+        "canCheck": can_update && plan.latest.is_some(),
+        "busy": busy(id),
         "stamp": stamp(&command),
     });
+    if !can_update {
+        return Some(value);
+    }
+    if id == "cursor_agent" {
+        value["upgradeTarget"] = json!("Grok Build");
+    }
     if check && let Some(source) = &plan.latest {
         match agent_versions::latest(source) {
-            Ok(latest) => {
+            Ok(latest) if eligible_latest(id, &latest) => {
                 value["updateAvailable"] = json!(
                     version
                         .as_deref()
-                        .is_some_and(|installed| newer(&latest, installed))
+                        .is_some_and(|installed| update_available(id, &latest, installed))
                 );
                 value["latest"] = json!(latest);
             }
+            Ok(_) => value["error"] = json!("The update feed did not return a supported version."),
             Err(error) => value["error"] = json!(error),
         }
     } else if plan.latest.is_some()
@@ -289,7 +408,7 @@ fn row(id: &'static str, check: bool) -> Option<Value> {
         value["updateAvailable"] = json!(
             version
                 .as_deref()
-                .is_some_and(|installed| newer(&latest, installed))
+                .is_some_and(|installed| update_available(id, &latest, installed))
         );
         value["latest"] = json!(latest);
     }
@@ -348,17 +467,18 @@ fn merged(previous: &[Value], fresh: Vec<Value>) -> Vec<Value> {
         .into_iter()
         .map(|mut row| {
             if row.get("error").is_some() && row["latest"].as_str().is_none() {
+                let id = row["id"].as_str().unwrap_or("");
                 let known = previous
                     .iter()
                     .find(|old| old["id"] == row["id"])
                     .and_then(|old| old["latest"].as_str())
-                    .filter(|latest| plausible_version(latest))
+                    .filter(|latest| eligible_latest(id, latest))
                     .map(str::to_owned);
                 if let Some(latest) = known {
                     row["updateAvailable"] = json!(
                         row["version"]
                             .as_str()
-                            .is_some_and(|installed| newer(&latest, installed))
+                            .is_some_and(|installed| update_available(id, &latest, installed))
                     );
                     row["latest"] = json!(latest);
                 }
@@ -394,10 +514,21 @@ fn with_cache<T>(read: impl FnOnce(&mut Cache) -> T) -> T {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let cache = slot.get_or_insert_with(|| {
-        cache_path()
+        let mut cache: Cache = cache_path()
             .and_then(|path| std::fs::read(path).ok())
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if cache.rows.iter().any(|row| {
+            row["id"].as_str().is_some_and(|id| {
+                build_cli(id)
+                    && row["latest"]
+                        .as_str()
+                        .is_some_and(|latest| !eligible_latest(id, latest))
+            })
+        }) {
+            cache.checked_at_ms = 0;
+        }
+        cache
     });
     read(cache)
 }
@@ -431,7 +562,7 @@ fn cached_latest(id: &str) -> Option<String> {
             .iter()
             .find(|row| row["id"] == id)
             .and_then(|row| row["latest"].as_str())
-            .filter(|latest| plausible_version(latest))
+            .filter(|latest| eligible_latest(id, latest))
             .map(str::to_owned)
     })
 }
@@ -442,7 +573,11 @@ pub(crate) fn cached(id: &str) -> Option<Value> {
     let mut row = with_cache(|cache| cache.rows.iter().find(|row| row["id"] == id).cloned())?;
 
     let current = crate::launcher::resolved_command(id).and_then(|command| stamp(&command));
-    if row["stamp"].as_str().is_some() && current.as_deref() != row["stamp"].as_str() {
+    if (row["stamp"].as_str().is_some() && current.as_deref() != row["stamp"].as_str())
+        || row["latest"]
+            .as_str()
+            .is_some_and(|latest| !eligible_latest(id, latest))
+    {
         row["updateAvailable"] = json!(false);
         refresh_one(id);
     }
@@ -569,13 +704,20 @@ fn quoted(path: &str) -> String {
 /// on it, because the update replaces the binary that turn is running.
 pub(crate) fn update(id: &str) -> Result<Value, String> {
     let plan = plan(id).ok_or_else(|| format!("tokenstat cannot update {id}"))?;
-    if crate::chat::agent_busy(id) {
+    if busy(id) {
         return Err("A chat is using this agent right now. Update it when that turn ends.".into());
     }
     let command = crate::launcher::resolved_command(id)
         .ok_or_else(|| format!("{id} is not installed on this machine"))?;
-    let before = version_of(&plan, &command);
-    let process = match &plan.via {
+    let before = version_of(id, &plan, &command);
+    let via = if build_cli(id) {
+        Via::Own(build_update_args(id, before.as_deref()).ok_or(
+            "This executable does not have a supported update path. Use Grok Build to update the unified CLI.",
+        )?)
+    } else {
+        plan.via.clone()
+    };
+    let process = match &via {
         Via::Own(args) => Some(crate::launcher::installer_process(&format!(
             "{} {}",
             quoted(&command),
@@ -596,18 +738,49 @@ pub(crate) fn update(id: &str) -> Result<Value, String> {
     let mut result = crate::launcher::run_installer_command(id, true, process)?;
     let after = crate::launcher::resolved_command(id)
         .as_deref()
-        .and_then(|command| version_of(&plan, command));
+        .and_then(|command| version_of(id, &plan, command));
     result["before"] = json!(before);
     result["after"] = json!(after);
+    if result["ok"] == true && build_cli(id) {
+        let issue = if after.as_deref().and_then(BuildCli::version) != Some(BuildCli::Unified) {
+            Some(
+                "Grok Build 2 was not found after the update. Check the CLI version and PATH on this host.",
+            )
+        } else if id == "cursor_agent"
+            && crate::launcher::resolved_command("grok")
+                .as_deref()
+                .and_then(build_cli_version)
+                .as_deref()
+                .and_then(BuildCli::version)
+                != Some(BuildCli::Unified)
+        {
+            Some(
+                "The Cursor alias switched, but the grok command on this host does not run the unified CLI. Check which grok executable comes first on PATH.",
+            )
+        } else {
+            None
+        };
+        if let Some(issue) = issue {
+            result["ok"] = json!(false);
+            let output = result["output"].as_str().unwrap_or_default();
+            result["output"] = json!(format!("{output}\n{issue}"));
+        }
+    }
     if result["ok"] == true {
         with_cache(|cache| {
             if let Some(row) = cache.rows.iter_mut().find(|row| row["id"] == id) {
                 let behind = row["latest"]
                     .as_str()
                     .zip(after.as_deref())
-                    .is_some_and(|(latest, installed)| newer(latest, installed));
+                    .is_some_and(|(latest, installed)| update_available(id, latest, installed));
                 row["version"] = json!(after);
                 row["updateAvailable"] = json!(behind);
+                if id == "cursor_agent" {
+                    row["canUpdate"] = json!(false);
+                    row["canCheck"] = json!(false);
+                    row["latest"] = Value::Null;
+                    row["upgradeTarget"] = Value::Null;
+                }
                 row["stamp"] = json!(
                     crate::launcher::resolved_command(id).and_then(|command| stamp(&command))
                 );
@@ -691,6 +864,65 @@ mod tests {
             assert_eq!(version_in(banner).as_deref(), Some(version), "{banner}");
         }
         assert_eq!(version_in("no version here 7"), None);
+    }
+
+    #[test]
+    fn grok_and_cursor_choose_their_documented_update_channels() {
+        let grok = build_version_in("grok 2.0.6 (945b2101f8a1, public 1.0.97) [unified]").unwrap();
+        let cursor = build_version_in("2026.11.19-043ef28").unwrap();
+        assert_eq!(BuildCli::version(&grok), Some(BuildCli::Unified));
+        assert_eq!(BuildCli::version(&cursor), Some(BuildCli::LegacyCursor));
+        assert_eq!(BuildCli::version("2026.19.70"), None);
+        assert_eq!(BuildCli::version("2.0.1.7"), None);
+        assert_eq!(
+            build_update_args("grok", Some("1.0.97")),
+            Some(&["update", "--channel", "unified"][..])
+        );
+        assert_eq!(
+            build_update_args("grok", Some(&grok)),
+            Some(&["update"][..])
+        );
+        assert_eq!(
+            build_update_args("cursor_agent", Some(&cursor)),
+            Some(&["update", "--channel", "grok"][..])
+        );
+        assert_eq!(build_update_args("cursor_agent", Some(&grok)), None);
+        assert_eq!(build_update_args("cursor_agent", None), None);
+        assert!(update_available("cursor_agent", "2.0.13", &cursor));
+        assert!(!update_available("cursor_agent", "2.0.13", &grok));
+        assert!(!update_available("cursor_agent", "2026.12.3", &cursor));
+        assert!(update_available("grok", "2.0.13", "1.0.97"));
+        assert!(update_available("grok", "2.0.13", &grok));
+        assert!(update_available("grok", "2.0.14", "2.0.13+local"));
+        assert!(!update_available("grok", "2.0.13", "2.0.13+local"));
+        assert!(!eligible_latest("grok", "1.0.97"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cursor_launch_checks_the_executable_instead_of_its_filename() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let directory = tempfile::tempdir().unwrap();
+        let binary = directory.path().join("agent-host");
+        let alias = directory.path().join("cursor-agent");
+        symlink(&binary, &alias).unwrap();
+        for (banner, allowed) in [
+            ("2026.11.19-043ef28", true),
+            ("Cursor CLI 2026.11.19-043ef28", true),
+            ("grok 2.0.6 (945b2101f8a1, public 1.0.97) [unified]", false),
+            ("2026.12.6\ngrok 2.0.6 [unified]", false),
+            ("Initialized on 2026.12.6", false),
+            ("unrecognized agent", false),
+        ] {
+            std::fs::write(&binary, format!("#!/bin/sh\nprintf '%s\\n' '{banner}'\n")).unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(
+                check_cursor_launch(alias.to_str().unwrap()).is_ok(),
+                allowed,
+                "{banner}"
+            );
+        }
     }
 
     #[test]

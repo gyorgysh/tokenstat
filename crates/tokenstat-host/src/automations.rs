@@ -980,14 +980,14 @@ const BACKENDS: &[BackendSpec] = &[
     BackendSpec {
         id: "grok",
         executable: "grok",
-        label: "Grok",
+        label: "Grok Build",
         command: "grok -p \"…\"",
         efforts: &["low", "medium", "high"],
     },
     BackendSpec {
         id: "cursor",
         executable: "cursor-agent",
-        label: "Cursor",
+        label: "Cursor (legacy)",
         command: "cursor-agent -p …",
         efforts: &[],
     },
@@ -2042,7 +2042,7 @@ impl Store {
         let info = writer
             .spawn_removing_env(
                 &tokenstat_pty::Spawn {
-                    command: crate::launcher::spawn_command(&argv[0]),
+                    command: crate::launcher::backend_command(&pending.job.backend, &argv[0])?,
                     args: argv[1..].to_vec(),
                     cwd: workspace.path.clone(),
                     workspace_id: Some(workspace.id.clone()),

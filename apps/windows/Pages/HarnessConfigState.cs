@@ -64,7 +64,11 @@ internal static class AgentUpdates
         var version = Format.Text(row, "version");
         if (version.Length > 0) parts.Add(L10n.Text("common.agent_updates.version", version));
         var latest = Format.Text(row, "latest");
-        if (Format.Flag(row, "updateAvailable") && latest.Length > 0) parts.Add(L10n.Text("common.agent_updates.available", latest));
+        if (Format.Flag(row, "updateAvailable") && latest.Length > 0)
+        {
+            var target = Format.Text(row, "upgradeTarget");
+            parts.Add(L10n.Text("common.agent_updates.available", target.Length > 0 ? $"{target} {latest}" : latest));
+        }
         else if (checkedNow && row["updateAvailable"] is not null) parts.Add(L10n.Text("common.agent_updates.up_to_date"));
         if (checkedNow && !Format.Flag(row, "canCheck")) parts.Add(L10n.Text("common.agent_updates.unknown_latest"));
         var error = Format.Text(row, "error");
