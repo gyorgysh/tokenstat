@@ -44,7 +44,13 @@ struct MetalChatProse: ProseRepresentable {
     private func update(_ view: MetalChatProseHost) {
         view.attach(to: viewport)
         let color = Color.primary.resolve(in: environment)
-        view.update(text: text, selectable: selectable, ink: SIMD4(color.red, color.green, color.blue, color.opacity))
+        let ink = SIMD4<Float>(
+            min(max(color.red, 0), 1),
+            min(max(color.green, 0), 1),
+            min(max(color.blue, 0), 1),
+            min(max(color.opacity, 0), 1)
+        )
+        view.update(text: text, selectable: selectable, ink: ink)
     }
 
     #if os(macOS)
@@ -80,9 +86,31 @@ private final class ProseLayoutManager: NSLayoutManager {
 }
 
 private final class ProseMetalView: MTKView {
+    func syncLayer() {
+        #if os(macOS)
+        wantsLayer = true
+        #endif
+        if let metalLayer = layer as? CAMetalLayer {
+            metalLayer.isOpaque = false
+            metalLayer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
+            metalLayer.presentsWithTransaction = true
+            #if os(macOS)
+            metalLayer.wantsExtendedDynamicRangeContent = false
+            #endif
+        }
+    }
+
     #if os(macOS)
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        syncLayer()
+    }
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        syncLayer()
+    }
     #endif
 }
 
@@ -101,7 +129,6 @@ final class MetalChatProseHost: ProsePlatformView, MTKViewDelegate {
     private var textDigest: SHA256.Digest?
     private var preparedSize: CGSize = .zero
     private var preparedScale: CGFloat = 0
-    fileprivate private(set) var frameRevision = 0
     private weak var viewport: ProseMetalViewport?
     private static let log = Logger(subsystem: "ai.tokenstat.tokenstat", category: "metal-chat")
 
@@ -133,39 +160,34 @@ final class MetalChatProseHost: ProsePlatformView, MTKViewDelegate {
         #endif
         addSubview(textView)
         if let surface {
-            surface.isPaused = true
-            surface.enableSetNeedsDisplay = true
-            surface.colorPixelFormat = .bgra8Unorm_srgb
-            surface.clearColor = MTLClearColorMake(0, 0, 0, 0)
+            configureMetalLayer(surface)
             surface.delegate = self
-            #if os(macOS)
-            surface.setAccessibilityElement(false)
-            surface.layer?.isOpaque = false
-            #else
-            surface.backgroundColor = .clear
-            surface.isOpaque = false
-            surface.isUserInteractionEnabled = false
-            surface.accessibilityElementsHidden = true
-            #endif
             addSubview(surface)
         }
     }
 
     required init?(coder: NSCoder) { nil }
 
+    fileprivate var canDrawMetal: Bool { count > 0 && instances != nil && atlas != nil }
+
     fileprivate func attach(to viewport: ProseMetalViewport?) {
         guard self.viewport !== viewport else { return }
         self.viewport?.detach(self)
         self.viewport = viewport
         viewport?.attach(self)
+        if viewport == nil && surface == nil {
+            showMetal(false)
+            return
+        }
+        #if os(macOS)
+        if window != nil { viewport?.observeScroll(of: self) }
+        #endif
         preparedSize = .zero
-        showMetal(false)
         updateSurface()
     }
 
     fileprivate func scopeChanged() {
         preparedSize = .zero
-        showMetal(false)
         updateSurface()
     }
 
@@ -183,8 +205,13 @@ final class MetalChatProseHost: ProsePlatformView, MTKViewDelegate {
         storage.setAttributedString(NSAttributedString(string: text, attributes: [
             .font: font, .foregroundColor: color, .ligature: 0,
         ]))
-        preparedSize = .zero
-        updateSurface()
+        if textChanged || !canDrawMetal {
+            preparedSize = .zero
+            updateSurface()
+        } else {
+            viewport?.requestFrame()
+            if let surface { invalidate(surface) }
+        }
     }
 
     func measure(_ width: CGFloat?, scale: CGFloat) -> CGSize? {
@@ -218,6 +245,11 @@ final class MetalChatProseHost: ProsePlatformView, MTKViewDelegate {
     override func layout() { super.layout(); updateSurface() }
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        if window == nil {
+            showMetal(false)
+            return
+        }
+        viewport?.observeScroll(of: self)
         preparedSize = .zero
         updateSurface()
     }
@@ -225,6 +257,10 @@ final class MetalChatProseHost: ProsePlatformView, MTKViewDelegate {
     override func layoutSubviews() { super.layoutSubviews(); updateSurface() }
     override func didMoveToWindow() {
         super.didMoveToWindow()
+        if window == nil {
+            showMetal(false)
+            return
+        }
         preparedSize = .zero
         updateSurface()
     }
@@ -233,7 +269,10 @@ final class MetalChatProseHost: ProsePlatformView, MTKViewDelegate {
     private func updateSurface() {
         guard bounds.width > 0, bounds.height > 0 else { return }
         textView.frame = bounds
-        guard surface != nil || viewport != nil, let pipeline = ProseMetalPipeline.shared, window != nil else { return }
+        guard surface != nil || viewport != nil, let pipeline = ProseMetalPipeline.shared, window != nil else {
+            showMetal(false)
+            return
+        }
         #if os(macOS)
         let scale = window?.backingScaleFactor ?? 1
         #else
@@ -243,8 +282,6 @@ final class MetalChatProseHost: ProsePlatformView, MTKViewDelegate {
         let started = ProcessInfo.processInfo.systemUptime
         preparedSize = bounds.size
         preparedScale = scale
-        frameRevision &+= 1
-        textLayout.drawsNativeGlyphs = true
         surface?.frame = bounds
         setLayoutWidth(bounds.width)
         let atlas = pipeline.atlas(font: font.fontName, points: font.pointSize, scale: scale)
@@ -261,6 +298,7 @@ final class MetalChatProseHost: ProsePlatformView, MTKViewDelegate {
             let ms = (ProcessInfo.processInfo.systemUptime - started) * 1000
             Self.log.notice("prepared glyphs=\(self.count, privacy: .public) cached=\(cached != nil, privacy: .public) cpu_ms=\(ms, privacy: .public)")
         }
+        showMetal(canDrawMetal && (surface != nil || (viewport?.isReady ?? false)))
         viewport?.requestFrame()
         if let surface { invalidate(surface) }
     }
@@ -335,26 +373,52 @@ final class MetalChatProseHost: ProsePlatformView, MTKViewDelegate {
         guard let pipeline = ProseMetalPipeline.shared,
               let pass = view.currentRenderPassDescriptor, let drawable = view.currentDrawable,
               let command = pipeline.queue.makeCommandBuffer(),
-              let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return }
+              let encoder = command.makeRenderCommandEncoder(descriptor: pass) else {
+            showMetal(false)
+            return
+        }
         configure(encoder, pipeline: pipeline, size: view.bounds.size)
         let glyphCount = encodeGlyphs(in: encoder, origin: .zero)
         encoder.endEncoding()
-        command.present(drawable)
-        let revision = frameRevision
-        let trace = MetalChatProse.trace
-        let log = Self.log
-        let cpu = (ProcessInfo.processInfo.systemUptime - started) * 1000
-        command.addCompletedHandler { [weak self] finished in
-            let shown = glyphCount > 0 && finished.status == .completed
-            if trace, shown {
+        if MetalChatProse.trace, glyphCount > 0 {
+            let log = Self.log
+            let cpu = (ProcessInfo.processInfo.systemUptime - started) * 1000
+            command.addCompletedHandler { finished in
+                guard finished.status == .completed else { return }
                 let gpu = (finished.gpuEndTime - finished.gpuStartTime) * 1000
                 log.notice("drew glyphs=\(glyphCount, privacy: .public) cpu_ms=\(cpu, privacy: .public) gpu_ms=\(gpu, privacy: .public)")
             }
-            DispatchQueue.main.async {
-                guard let self, self.frameRevision == revision else { return }
-                self.showMetal(shown)
-            }
         }
+        presentAndCommit(command, drawable: drawable, view: view)
+        showMetal(glyphCount > 0)
+    }
+}
+
+@MainActor
+private func configureMetalLayer(_ view: ProseMetalView) {
+    view.isPaused = true
+    view.enableSetNeedsDisplay = true
+    view.colorPixelFormat = .bgra8Unorm
+    view.clearColor = MTLClearColorMake(0, 0, 0, 0)
+    #if os(macOS)
+    view.setAccessibilityElement(false)
+    #else
+    view.backgroundColor = .clear
+    view.isOpaque = false
+    view.isUserInteractionEnabled = false
+    view.accessibilityElementsHidden = true
+    #endif
+    view.syncLayer()
+}
+
+@MainActor
+private func presentAndCommit(_ command: MTLCommandBuffer, drawable: CAMetalDrawable, view: MTKView) {
+    if let metalLayer = view.layer as? CAMetalLayer, metalLayer.presentsWithTransaction {
+        command.commit()
+        command.waitUntilScheduled()
+        drawable.present()
+    } else {
+        command.present(drawable)
         command.commit()
     }
 }
@@ -438,43 +502,71 @@ fileprivate final class ProseMetalViewport: NSObject, MTKViewDelegate {
     private weak var surface: ProseMetalView?
     private let rows = NSHashTable<MetalChatProseHost>.weakObjects()
     private var framePending = false
-    private var frameNumber = 0
-    private var presentedFrame = 0
-    private var generation = 0
+    private var isDrawing = false
     private var submittedNonempty = false
+    #if os(macOS)
+    private weak var observedClipView: NSClipView?
+    private nonisolated(unsafe) var scrollObserver: NSObjectProtocol?
+    #endif
     private static let log = Logger(subsystem: "ai.tokenstat.tokenstat", category: "metal-chat")
+
+    deinit {
+        #if os(macOS)
+        if let scrollObserver {
+            NotificationCenter.default.removeObserver(scrollObserver)
+        }
+        #endif
+    }
+
+    var isReady: Bool {
+        guard let surface else { return false }
+        return surface.window != nil && surface.bounds.width > 0 && surface.bounds.height > 0
+    }
 
     func makeSurface() -> ProseMetalView {
         let view = ProseMetalView(frame: .zero, device: ProseMetalPipeline.shared?.device)
-        view.isPaused = true
-        view.enableSetNeedsDisplay = true
-        view.colorPixelFormat = .bgra8Unorm_srgb
-        view.clearColor = MTLClearColorMake(0, 0, 0, 0)
+        configureMetalLayer(view)
         view.delegate = self
-        #if os(macOS)
-        view.setAccessibilityElement(false)
-        view.layer?.isOpaque = false
-        #else
-        view.backgroundColor = .clear
-        view.isOpaque = false
-        view.isUserInteractionEnabled = false
-        view.accessibilityElementsHidden = true
-        #endif
         surface = view
         submittedNonempty = false
         return view
     }
 
+    #if os(macOS)
+    func observeScroll(of row: MetalChatProseHost) {
+        guard let clipView = row.enclosingScrollView?.contentView, clipView !== observedClipView else { return }
+        if let scrollObserver {
+            NotificationCenter.default.removeObserver(scrollObserver)
+            self.scrollObserver = nil
+        }
+        observedClipView = clipView
+        clipView.postsBoundsChangedNotifications = true
+        scrollObserver = NotificationCenter.default.addObserver(
+            forName: NSView.boundsDidChangeNotification,
+            object: clipView,
+            queue: nil
+        ) { [weak self] _ in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { self?.requestFrame() }
+            } else {
+                DispatchQueue.main.async { [weak self] in self?.requestFrame() }
+            }
+        }
+    }
+    #endif
+
     func setScope(_ scope: AnyHashable?) {
         guard self.scope != scope else { return }
         self.scope = scope
-        restoreNative()
         rows.allObjects.forEach { $0.scopeChanged() }
         requestFrame()
     }
 
     func attach(_ row: MetalChatProseHost) {
         rows.add(row)
+        #if os(macOS)
+        if row.window != nil { observeScroll(of: row) }
+        #endif
         requestFrame()
     }
 
@@ -484,77 +576,93 @@ fileprivate final class ProseMetalViewport: NSObject, MTKViewDelegate {
     }
 
     func restoreNative() {
-        generation &+= 1
+        #if os(macOS)
+        if let scrollObserver {
+            NotificationCenter.default.removeObserver(scrollObserver)
+            self.scrollObserver = nil
+        }
+        observedClipView = nil
+        #endif
         rows.allObjects.forEach { $0.showMetal(false) }
     }
 
     func requestFrame() {
-        guard !framePending else { return }
-        framePending = true
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.framePending = false
-            if let surface = self.surface { invalidate(surface) }
+        guard let surface else { return }
+        if isDrawing {
+            guard !framePending else { return }
+            framePending = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.framePending = false
+                if let surface = self.surface { invalidate(surface) }
+            }
+            return
         }
+        invalidate(surface)
     }
 
-    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) { requestFrame() }
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        if isReady {
+            for row in rows.allObjects {
+                row.showMetal(row.canDrawMetal)
+            }
+        }
+        requestFrame()
+    }
 
     func draw(in view: MTKView) {
         let started = ProcessInfo.processInfo.systemUptime
         guard let view = view as? ProseMetalView, view === surface, view.window != nil,
               view.bounds.width > 0, view.bounds.height > 0 else { return }
+        isDrawing = true
+        defer { isDrawing = false }
         let visible = rows.allObjects.compactMap { row in row.visibleRect(in: view).map { (row, $0) } }
-        guard !visible.isEmpty || submittedNonempty,
-              let pipeline = ProseMetalPipeline.shared,
+        guard !visible.isEmpty || submittedNonempty else { return }
+        guard let pipeline = ProseMetalPipeline.shared,
               let pass = view.currentRenderPassDescriptor, let drawable = view.currentDrawable,
               let command = pipeline.queue.makeCommandBuffer(),
-              let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return }
+              let encoder = command.makeRenderCommandEncoder(descriptor: pass) else {
+            for (row, _) in visible { row.showMetal(false) }
+            return
+        }
         configure(encoder, pipeline: pipeline, size: view.bounds.size)
         let scaleX = CGFloat(drawable.texture.width) / view.bounds.width
         let scaleY = CGFloat(drawable.texture.height) / view.bounds.height
-        var drawn: [ObjectIdentifier: Int] = [:]
+        var drawnRows = 0
         var glyphs = 0
         for (row, rect) in visible {
             let clip = rect.intersection(view.bounds)
-            let x = Int(floor(clip.minX * scaleX))
-            let y = Int(floor(clip.minY * scaleY))
-            let width = min(drawable.texture.width, Int(ceil(clip.maxX * scaleX))) - x
-            let height = min(drawable.texture.height, Int(ceil(clip.maxY * scaleY))) - y
+            let x = max(0, min(drawable.texture.width, Int(floor(clip.minX * scaleX))))
+            let y = max(0, min(drawable.texture.height, Int(floor(clip.minY * scaleY))))
+            let maxX = max(x, min(drawable.texture.width, Int(ceil(clip.maxX * scaleX))))
+            let maxY = max(y, min(drawable.texture.height, Int(ceil(clip.maxY * scaleY))))
+            let width = maxX - x
+            let height = maxY - y
             guard width > 0, height > 0 else { continue }
             encoder.setScissorRect(MTLScissorRect(x: x, y: y, width: width, height: height))
             let count = row.encodeGlyphs(in: encoder, origin: rect.origin)
             if count > 0 {
                 glyphs += count
-                drawn[ObjectIdentifier(row)] = row.frameRevision
+                drawnRows += 1
+                row.showMetal(true)
+            } else {
+                row.showMetal(false)
             }
         }
         encoder.endEncoding()
-        command.present(drawable)
-        submittedNonempty = !drawn.isEmpty
-        frameNumber &+= 1
-        let frame = frameNumber
-        let generation = generation
-        let presentedRows = drawn
-        let glyphCount = glyphs
-        let elapsed = (ProcessInfo.processInfo.systemUptime - started) * 1000
-        let trace = MetalChatProse.trace
-        let log = Self.log
-        command.addCompletedHandler { [weak self] result in
-            let success = result.status == .completed
-            if trace, success {
+        submittedNonempty = drawnRows > 0
+        if MetalChatProse.trace, drawnRows > 0 {
+            let elapsed = (ProcessInfo.processInfo.systemUptime - started) * 1000
+            let log = Self.log
+            let rowsCount = drawnRows
+            let glyphCount = glyphs
+            command.addCompletedHandler { result in
+                guard result.status == .completed else { return }
                 let gpu = (result.gpuEndTime - result.gpuStartTime) * 1000
-                log.notice("batch rows=\(presentedRows.count, privacy: .public) glyphs=\(glyphCount, privacy: .public) cpu_ms=\(elapsed, privacy: .public) gpu_ms=\(gpu, privacy: .public)")
-            }
-            DispatchQueue.main.async {
-                guard let self, generation == self.generation, frame > self.presentedFrame else { return }
-                self.presentedFrame = frame
-                for row in self.rows.allObjects {
-                    row.showMetal(success && presentedRows[ObjectIdentifier(row)] == row.frameRevision)
-                }
+                log.notice("batch rows=\(rowsCount, privacy: .public) glyphs=\(glyphCount, privacy: .public) cpu_ms=\(elapsed, privacy: .public) gpu_ms=\(gpu, privacy: .public)")
             }
         }
-        command.commit()
+        presentAndCommit(command, drawable: drawable, view: view)
     }
 }
 
@@ -666,9 +774,11 @@ private final class ProseMetalPipeline {
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = library.makeFunction(name: "proseVertex")
         descriptor.fragmentFunction = library.makeFunction(name: "proseInk")
-        descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm_srgb
+        descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
         descriptor.colorAttachments[0].isBlendingEnabled = true
+        descriptor.colorAttachments[0].sourceRGBBlendFactor = .one
         descriptor.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        descriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
         descriptor.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
         guard let state = try? device.makeRenderPipelineState(descriptor: descriptor) else { return nil }
         self.device = device
