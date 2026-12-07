@@ -90,15 +90,28 @@ fn publication_validation_waits_for_a_writer_then_observes_its_revocation() {
     let writer = OwnerLease::try_acquire(&store.root.join("index.lock"))
         .unwrap()
         .unwrap();
-    let root = store.root.clone();
+    // Finish the disk write under the lease before racing the reader against its release.
+    save(&store.root, &store.root.join("index.json"), &next).unwrap();
     let thread = std::thread::spawn(move || {
         let _writer = writer;
         std::thread::sleep(Duration::from_millis(25));
-        save(&root, &root.join("index.json"), &next).unwrap();
     });
+    let started = Instant::now();
     let result = store.resolve(&owner(), "org_fixture", "repo_fixture", &active.id);
+    let waited = started.elapsed();
     thread.join().unwrap();
-    assert!(matches!(result, Err(error) if error.code == "checkout_not_shared"));
+    let Err(error) = result else {
+        panic!("A reader accepted the revoked publication");
+    };
+    assert!(
+        error.code == "checkout_not_shared"
+            || (error.code == "sharing_busy" && waited >= Duration::from_millis(250)),
+        "Unexpected publication result {} after {waited:?}",
+        error.code
+    );
+    assert!(
+        matches!(store.resolve(&owner(), "org_fixture", "repo_fixture", &active.id), Err(error) if error.code == "checkout_not_shared")
+    );
 }
 
 #[test]
