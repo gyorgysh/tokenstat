@@ -21,6 +21,8 @@ desktop is a review build. Newest first.
 
 ### Fixed
 
+- On Apple platforms, SwiftTerm 1.99.5 improves input method handling and limits memory use during truecolor output.
+- Updated Rust dependencies to address two JSON parsing advisories and replace a withdrawn crate version.
 - On iPhone and iPad, older messages keep their place while a reply is streaming or more history loads.
 - On iPhone and iPad, pulling to refresh a machine finishes while its page stays open.
 - On Mac, a build with an identical bundled host daemon keeps the running daemon. Extra host connections close after a burst of requests.

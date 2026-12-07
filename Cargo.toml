@@ -48,7 +48,7 @@ tokenstat-paths = { path = "crates/tokenstat-paths", version = "1.29.0" }
 # Core. Deliberately no network stack here: the privacy guarantee is that the
 # crate reading your logs cannot send them anywhere.
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 thiserror = "2"
 jiff = "1.0"
 blake3 = "1"
@@ -82,7 +82,11 @@ igd-next = { version = "0.18", default-features = false, features = ["io_sync", 
 # Already in the tree through tokio. Used directly to make the IPv6 direct
 # listener IPv6-only, so it never fights the IPv4 listener for the same port.
 socket2 = "0.6"
-russh = { version = "0.65.0", default-features = false, features = ["ring"] }
+# Keep the algorithms previously enabled by russh when using the ring provider.
+russh = { version = "0.66.1", default-features = false, features = [
+    "ring", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh",
+    "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-encryption", "hash-sha1",
+] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "io-util"] }
 rand = "0.10"
 chacha20poly1305 = "0.11"

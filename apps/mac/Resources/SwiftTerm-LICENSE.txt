@@ -1,6 +1,6 @@
 ### Text: SwiftTerm
 
-Applies to: SwiftTerm 1.99.4
+Applies to: SwiftTerm 1.99.5
 
 MIT License
 
