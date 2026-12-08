@@ -7,11 +7,11 @@
 
 //! What Grok's own account says is left of the plan.
 //!
-//! Unified Grok Build 2.0 stores a Cursor-backed session (`cursor::session`) in
-//! `~/.grok/auth.json` and exposes `grok usage --json`. Legacy Grok CLI stores
-//! an xAI OIDC token (`https://auth.x.ai::...`) for xAI's billing endpoint.
-//! Both shapes are supported here, and refresh tokens are never rotated by
-//! tokenstat.
+//! Unified Grok Build 2.0 exposes `grok usage --json`, which is tried first so
+//! tokenstat relies on the CLI's own auth and refresh flow. When `grok usage`
+//! is unavailable (older CLI builds or missing binary), tokenstat falls back to
+//! the stored account in `~/.grok/auth.json` (Cursor-backed `cursor::session`
+//! or legacy xAI OIDC) without rotating refresh tokens.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -146,6 +146,22 @@ fn fetch_home(
     environment: &[(String, String)],
     remove: &[&str],
 ) -> LimitsReading {
+    let program = crate::vendor_cli::program("grok", GROK_DIRS);
+    fetch_home_with_program(program.as_deref(), home, environment, remove)
+}
+
+fn fetch_home_with_program(
+    program: Option<&Path>,
+    home: Option<&Path>,
+    environment: &[(String, String)],
+    remove: &[&str],
+) -> LimitsReading {
+    if let Some(program) = program
+        && let Some(reading) = cli_usage(program, home, environment, remove)
+    {
+        return reading;
+    }
+
     let candidates = home.map(stored_accounts).unwrap_or_default();
     let now = now_ms();
     let mut live = Vec::new();
@@ -159,8 +175,7 @@ fn fetch_home(
     }
     let live = ordered_live_candidates(live);
 
-    let mut fallback_note: Option<String> = None;
-    let mut transient_note: Option<String> = None;
+    let mut last_note: Option<String> = None;
     for candidate in &live {
         let outcome = match candidate.kind {
             AccountKind::Cursor => crate::cursor::fetch_limits_for_token("grok", &candidate.key),
@@ -168,26 +183,13 @@ fn fetch_home(
         };
         match outcome {
             Ok(reading) => return reading,
-            Err(LimitsFailure::Auth(note) | LimitsFailure::NoWindows(note)) => {
-                fallback_note.get_or_insert(note);
-            }
-            Err(LimitsFailure::Transient(note)) => {
-                transient_note.get_or_insert(note);
+            Err(failure) => {
+                last_note.get_or_insert(failure.into_note());
             }
         }
     }
 
-    if let Some(note) = transient_note
-        && fallback_note.is_none()
-    {
-        return unavailable(note);
-    }
-
-    if let Some(reading) = cli_usage(home, environment, remove) {
-        return reading;
-    }
-
-    if let Some(note) = fallback_note {
+    if let Some(note) = last_note {
         return unavailable(note);
     }
     if saw_expired {
@@ -199,13 +201,13 @@ fn fetch_home(
 }
 
 fn cli_usage(
+    program: &Path,
     home: Option<&Path>,
     environment: &[(String, String)],
     remove: &[&str],
 ) -> Option<LimitsReading> {
-    let program = crate::vendor_cli::program("grok", GROK_DIRS)?;
     let raw = crate::vendor_cli::run_with_env(
-        &program,
+        program,
         &["usage", "--json"],
         GROK_DIRS,
         CLI_TIMEOUT,
@@ -654,5 +656,53 @@ mod tests {
         )
         .unwrap();
         assert!(weekly_window(&config).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_usage_runs_before_stored_account_http_fallback() {
+        use base64::Engine;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let grok = bin.join("grok");
+        std::fs::write(
+            &grok,
+            "#!/bin/sh\nprintf '%s\\n' '{\"status\":\"ok\",\"plan\":\"Plus\",\"period\":\"weekly\",\"usedPercent\":7.5,\"resetsAt\":\"2026-12-10T18:02:36Z\"}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&grok, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"iss":"https://authentication.cursor.sh","sub":"example-user"}"#);
+        let token = format!("header.{payload}.signature");
+        std::fs::write(
+            home.join("auth.json"),
+            serde_json::json!({
+                "cursor::session": {
+                    "key": token,
+                    "expires_at": "2027-01-30T17:24:19Z",
+                    "oidc_issuer": "https://cursor.com"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let reading = fetch_home_with_program(Some(&grok), Some(&home), &[], &[]);
+        assert!(reading.limits.has_reading());
+        assert_eq!(reading.limits.plan.as_deref(), Some("Plus"));
+        assert_eq!(reading.limits.windows[0].label, "weekly");
+        assert_eq!(reading.limits.windows[0].percent, 7.5);
+        assert!(reading.is_merged);
+        assert_eq!(
+            reading.account_key.as_deref(),
+            Some(crate::cursor::account_key(&token).as_str())
+        );
     }
 }

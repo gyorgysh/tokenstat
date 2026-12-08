@@ -9,7 +9,7 @@ desktop is a review build. Newest first.
 
 ### Added
 
-- Plan limits read unified Grok Build accounts and fall back to `grok usage --json` when needed, while keeping legacy xAI accounts working. When Cursor and Grok Build share a merged plan on the same account, Home shows that limit once under Grok instead of repeating it.
+- Plan limits prefer `grok usage --json` for unified Grok Build accounts and fall back to stored credentials for older CLIs and legacy xAI accounts. When Cursor and Grok Build share a merged plan on the same account, Home shows that limit once under Grok instead of repeating it.
 - Antigravity chats show subagents, step plans, context size, tool inventory, read images, and live file edit counts in the timeline and inspector.
 
 ### Changed
