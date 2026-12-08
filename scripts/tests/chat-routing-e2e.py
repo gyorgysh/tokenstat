@@ -25,9 +25,9 @@ FAKE_PROVIDER = r'''#!/usr/bin/python3
 import fcntl, json, os, pathlib, sys, time, uuid
 root = pathlib.Path(__file__).resolve().parent.parent
 backend = pathlib.Path(sys.argv[0]).name
-# Catalog probes are separate from turns and must not consume a refusal.
-if '--version' in sys.argv or '--help' in sys.argv or 'app-server' in sys.argv or sys.argv[1:] == ['models']:
-    print(backend + ' QA 1.0')
+# Catalog and limits probes are separate from turns and must not consume a refusal.
+if '--version' in sys.argv or '--help' in sys.argv or 'app-server' in sys.argv or sys.argv[1:] == ['models'] or sys.argv[1:] == ['usage', '--json']:
+    print(json.dumps({'status': 'error'}) if sys.argv[1:] == ['usage', '--json'] else backend + ' QA 1.0')
     sys.exit(0)
 if '--qa-hold' in sys.argv:
     (root / 'terminal.ready').touch()
