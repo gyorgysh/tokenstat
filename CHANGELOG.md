@@ -5,6 +5,24 @@ and MCP server. They develop together under one version number. A stable
 release carries every CLI target and the macOS desktop app. The Windows
 desktop is a review build. Newest first.
 
+## [1.30.0] - 2026-12-08
+
+### Added
+
+- Plan limits read unified Grok Build accounts and fall back to `grok usage --json` when needed, while keeping legacy xAI accounts working. When Cursor and Grok Build share a merged plan on the same account, Home shows that limit once under Grok instead of repeating it.
+- Antigravity chats show subagents, step plans, context size, tool inventory, read images, and live file edit counts in the timeline and inspector.
+
+### Changed
+
+- Antigravity plan limits prefer `agy usage --json` on newer builds and fall back to `agy -p /usage --output-format json` on older ones.
+
+### Fixed
+
+- On Mac, Metal chat text stays in sRGB without flashing bright white during scrolling or redraws.
+- Antigravity turns wait for running background tasks instead of cutting off after two minutes, hide daemon exit noise from replies, retire lingering child processes after a final result, and match hook approvals and tool outputs to the same step row.
+- Finished chats clear Working before the final completion event arrives and recover cleanly if a turn lock fails. On Mac, switching away from a chat keeps refreshing running workspaces in the sidebar so completed chats do not stay marked Working.
+- Antigravity plan limits ignore placeholder 1970 reset timestamps instead of showing a bogus reset date.
+
 ## [1.29.0] - 2026-12-08
 
 ### Added
