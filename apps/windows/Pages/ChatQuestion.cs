@@ -78,7 +78,7 @@ internal static class ChatQuestionText
             }
             kept.Add(line);
         }
-        if (!streaming) kept.AddRange(block);
+        if (!streaming && !(inside && isPlan)) kept.AddRange(block);
         return string.Join("\n", kept).Replace("\n\n\n", "\n\n").Trim();
     }
 

@@ -52,9 +52,22 @@ impl Scanner {
         self.from = self.from.saturating_sub(removed);
     }
 
-    /// See `chat_question::Scanner::finish`.
+    /// See `chat_question::Scanner::finish`. A reply that ends inside a plan
+    /// block still reports it when its JSON is whole: some agents stop
+    /// without writing the closing fence.
     pub fn finish(&mut self, text: &str) -> Option<Value> {
-        self.scan(&format!("{text}\n"))
+        let closed = self.scan(&format!("{text}\n"));
+        closed.or_else(|| self.unclosed(text))
+    }
+
+    fn unclosed(&mut self, text: &str) -> Option<Value> {
+        let rest = text.get(self.from..)?.strip_prefix("```")?;
+        let body = rest.strip_prefix(FENCE)?;
+        if !body.starts_with(char::is_whitespace) {
+            return None;
+        }
+        self.from = text.len();
+        parse(body)
     }
 }
 
@@ -141,6 +154,22 @@ mod tests {
             "the last line may still be arriving"
         );
         assert!(scanner.finish(&done).is_some());
+    }
+
+    #[test]
+    fn a_reply_that_ends_inside_a_whole_plan_still_reports_it() {
+        let mut scanner = Scanner::default();
+        let text = format!(
+            "{}Rendering.\n```{FENCE}\n{{\"steps\":[{{\"step\":\"Build\",\"status\":\"in_progress\"}}]}}\n",
+            block(r#"{"steps":[{"step":"Build","status":"pending"}]}"#)
+        );
+        assert_eq!(scanner.scan(&text).unwrap()[0]["status"], "pending");
+        assert_eq!(scanner.finish(&text).unwrap()[0]["status"], "in_progress");
+        assert!(
+            Scanner::default()
+                .finish(&format!("```{FENCE}\n{{\"steps\":[{{\"step\":\"Cut"))
+                .is_none()
+        );
     }
 
     #[test]

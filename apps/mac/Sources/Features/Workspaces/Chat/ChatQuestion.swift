@@ -34,7 +34,7 @@ enum ChatQuestionText {
     static func stripping(_ text: String, streaming: Bool = true) -> String {
         guard text.contains(fence) || text.contains(planFence) else { return text }
         var result = scanBlocks(in: text)
-        if !streaming { result.kept.append(contentsOf: result.unfinished) }
+        if !streaming, !result.unfinishedIsPlan { result.kept.append(contentsOf: result.unfinished) }
         return result.kept.joined(separator: "\n")
             .replacingOccurrences(of: "\n\n\n", with: "\n\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -45,7 +45,7 @@ enum ChatQuestionText {
         return !scanBlocks(in: text).unfinished.isEmpty
     }
 
-    private static func scanBlocks(in text: String) -> (kept: [String], unfinished: [String]) {
+    private static func scanBlocks(in text: String) -> (kept: [String], unfinished: [String], unfinishedIsPlan: Bool) {
         var kept: [String] = []
         var inside = false
         var isPlan = false
@@ -89,7 +89,7 @@ enum ChatQuestionText {
             }
             kept.append(line)
         }
-        return (kept, block)
+        return (kept, block, inside && isPlan)
     }
 
     private static func opening(in line: String) -> (prefix: String, fenceLine: String, sameLineBody: String?, isPlan: Bool)? {

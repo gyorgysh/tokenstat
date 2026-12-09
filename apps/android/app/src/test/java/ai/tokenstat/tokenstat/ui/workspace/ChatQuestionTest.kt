@@ -89,6 +89,8 @@ class ChatQuestionTest {
         assertEquals(abandoned, stripQuestionBlocks(abandoned))
         assertEquals(abandoned, stripQuestionBlocks("$abandoned\n$block"))
         assertEquals(unfinished, stripQuestionBlocks(unfinished, streaming = false))
+        val unclosedPlan = "Rendering.\n```$PLAN_FENCE\n{\"steps\":[{\"step\":\"Build\",\"status\":\"in_progress\"}]}\n"
+        assertEquals("Rendering.", stripQuestionBlocks(unclosedPlan, streaming = false))
     }
 
     @Test

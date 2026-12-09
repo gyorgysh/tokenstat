@@ -71,7 +71,7 @@ fun stripQuestionBlocks(text: String, streaming: Boolean = true): String {
         }
         kept.add(line)
     }
-    if (!streaming) kept.addAll(block)
+    if (!streaming && !(inside && isPlan)) kept.addAll(block)
     return kept.joinToString("\n").replace("\n\n\n", "\n\n").trim()
 }
 
