@@ -6050,8 +6050,13 @@ impl Store {
                 return Err("invalid attachment directory".into());
             }
         }
-        let mut files =
-            fs::read_dir(&directory).map_err(|_| "an attachment is no longer available")?;
+        let mut files = fs::read_dir(&directory)
+            .map_err(|_| "an attachment is no longer available")?
+            .filter(|entry| {
+                !entry
+                    .as_ref()
+                    .is_ok_and(|entry| files::is_finder_metadata(&entry.file_name()))
+            });
         let file = files
             .next()
             .ok_or("an attachment is no longer available")?
@@ -6443,6 +6448,9 @@ fn copy_fork_files(source: &Path, destination: &Path) -> Result<(), String> {
     }
     for attachment in fs::read_dir(source).map_err(|error| error.to_string())? {
         let attachment = attachment.map_err(|error| error.to_string())?;
+        if files::is_finder_metadata(&attachment.file_name()) {
+            continue;
+        }
         if !attachment
             .file_type()
             .map_err(|error| error.to_string())?
@@ -6454,6 +6462,9 @@ fn copy_fork_files(source: &Path, destination: &Path) -> Result<(), String> {
         fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
         for file in fs::read_dir(attachment.path()).map_err(|error| error.to_string())? {
             let file = file.map_err(|error| error.to_string())?;
+            if files::is_finder_metadata(&file.file_name()) {
+                continue;
+            }
             let path = file.path();
             let metadata = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
             if !metadata.is_file() || metadata.len() > files::FILE_BYTES {
@@ -16437,6 +16448,26 @@ mod tests {
             .filter_map(|event| event.pointer("/event/kind").and_then(|kind| kind.as_str()))
             .collect();
         assert_eq!(kinds, ["attachment"]);
+    }
+
+    #[test]
+    fn finder_metadata_in_the_files_folder_does_not_block_attachments() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::at(root.path().join("chat"));
+        conversation_for_receipts(&store, "revealed");
+        let first = store
+            .attach("revealed", "one.png", &crate::base64::encode(b"one"), None)
+            .unwrap();
+        let files = store.root.join("revealed").join("files");
+        fs::write(files.join(".DS_Store"), b"finder").unwrap();
+        fs::write(files.join(&first.id).join(".DS_Store"), b"finder").unwrap();
+        let second = store
+            .attach("revealed", "two.png", &crate::base64::encode(b"two"), None)
+            .unwrap();
+        for (attachment, bytes) in [(first, b"one"), (second, b"two")] {
+            let data = store.attachment_data("revealed", &attachment.id).unwrap();
+            assert_eq!(crate::base64::decode(&data.data).unwrap(), bytes);
+        }
     }
 
     #[test]

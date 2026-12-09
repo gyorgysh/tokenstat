@@ -29,6 +29,12 @@ fn regular(path: &Path) -> Result<(), String> {
     }
     Ok(())
 }
+/// Finder writes `.DS_Store` into any folder a person opens, and `._` files
+/// on volumes without extended attributes. Neither is an attachment.
+pub(crate) fn is_finder_metadata(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|name| name == ".DS_Store" || name.starts_with("._"))
+}
 fn directory(path: &Path) -> Result<(), String> {
     let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if !meta.is_dir() {
@@ -181,14 +187,22 @@ fn stored_bytes(chat: &Path) -> Result<u64, String> {
     let mut bytes = 0u64;
     let mut count = 0usize;
     for folder in fs::read_dir(&files).map_err(|e| e.to_string())? {
-        let folder = folder.map_err(|e| e.to_string())?.path();
+        let folder = folder.map_err(|e| e.to_string())?;
+        if is_finder_metadata(&folder.file_name()) {
+            continue;
+        }
+        let folder = folder.path();
         count += 1;
         if count > 4096 {
             return Err("this conversation has too many files".into());
         }
         directory(&folder)?;
         for file in fs::read_dir(&folder).map_err(|e| e.to_string())? {
-            let file = file.map_err(|e| e.to_string())?.path();
+            let file = file.map_err(|e| e.to_string())?;
+            if is_finder_metadata(&file.file_name()) {
+                continue;
+            }
+            let file = file.path();
             regular(&file)?;
             count += 1;
             if count > 4096 {

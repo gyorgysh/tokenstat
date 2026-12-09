@@ -17,6 +17,7 @@ desktop is a review build. Newest first.
 - On Mac, arrow keys move through the whole Chats list after you start a new chat, not just that project's chats.
 - Replies that link to many project files no longer end with a false "up to 20 files" error.
 - A plan an agent leaves open at the end of a reply updates the plan panel instead of showing as raw code.
+- Sending files no longer fails with "invalid attachment directory" after a chat's files were opened in Finder.
 
 ## [1.30.0] - 2026-12-08
 
