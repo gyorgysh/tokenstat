@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-tokenstat-source-available
 import SwiftUI
+import UniformTypeIdentifiers
 #if os(macOS)
 import AppKit
 #else
@@ -28,10 +29,21 @@ extension ChatModel {
 private struct PresentChatImagesKey: EnvironmentKey {
     static let defaultValue: (([ChatAttachment], String) -> Void)? = nil
 }
+struct ChatImageAccess {
+    var hostIsLocal: Bool
+    var canRead: @MainActor () -> Bool
+}
+private struct ChatImageAccessKey: EnvironmentKey {
+    static let defaultValue: ChatImageAccess? = nil
+}
 extension EnvironmentValues {
     var presentChatImages: (([ChatAttachment], String) -> Void)? {
         get { self[PresentChatImagesKey.self] }
         set { self[PresentChatImagesKey.self] = newValue }
+    }
+    var chatImageAccess: ChatImageAccess? {
+        get { self[ChatImageAccessKey.self] }
+        set { self[ChatImageAccessKey.self] = newValue }
     }
 }
 
@@ -39,6 +51,7 @@ struct ChatImageGallery: View {
     let resources: [ChatImageResource]
     var compact = false
     @Environment(\.presentChatImages) private var present
+    @Environment(\.chatImageAccess) private var access
     @State private var dimensions: [String: ChatImageDimensions] = [:]
     private struct MetadataRequest: Equatable { let id: String; let file: URL?; let data: Data? }
     private var metadataRequests: [MetadataRequest] {
@@ -78,6 +91,11 @@ struct ChatImageGallery: View {
         }
     }
 
+    private func original(of attachment: ChatAttachment, access: ChatImageAccess) -> URL? {
+        let path = (access.hostIsLocal ? attachment.sourcePath : nil) ?? ChatAttachmentOrigins.origin(for: attachment.id)
+        return path.map { URL(fileURLWithPath: $0) }
+    }
+
     private var compactSize: CGFloat {
         #if os(macOS)
         64
@@ -104,10 +122,125 @@ struct ChatImageGallery: View {
                 .contentShape(RoundedRectangle(cornerRadius: 9))
         }
         .buttonStyle(QuietLinkStyle())
+        .contextMenu {
+            if let access {
+                let actions = ChatImageFileActions(resource: resource, canRead: access.canRead)
+                #if os(macOS)
+                Button(L10n.text("common.chat.images.open_menu"), .preview) { actions.open() }
+                    .disabled(!resource.available)
+                #endif
+                Button(L10n.text("common.chat.images.copy"), .copy) { actions.copy() }
+                    .disabled(!resource.available)
+                #if os(macOS)
+                Button(L10n.text("common.chat.images.save_as"), .download) { actions.save() }
+                    .disabled(!resource.available)
+                if let original = original(of: resource.attachment, access: access) {
+                    Section {
+                        Button(L10n.text("common.chat.images.reveal"), .reveal) { ChatImageFileActions.reveal(original) }
+                    }
+                }
+                #endif
+            }
+        }
         .help(L10n.text("common.chat.images.view", resource.attachment.name))
         .accessibilityLabel(L10n.text("common.chat.images.view", resource.attachment.name))
         .accessibilityValue(L10n.text("common.chat.images.position", "\(index + 1)", "\(resources.count)"))
     }
+}
+
+@MainActor
+private struct ChatImageFileActions {
+    let resource: ChatImageResource
+    let canRead: @MainActor () -> Bool
+
+    #if os(macOS)
+    func open() { run { NSWorkspace.shared.open($0) } }
+    func save() { run(saveFile) }
+
+    static func reveal(_ original: URL) {
+        Task {
+            let exists = await Task.detached { FileManager.default.fileExists(atPath: original.path) }.value
+            if exists { NSWorkspace.shared.activateFileViewerSelecting([original]) } else { NSSound.beep() }
+        }
+    }
+    #endif
+    func copy() { run(copyImage) }
+
+    private func run(_ action: @escaping @MainActor (URL) -> Void) {
+        let resource = resource
+        let canRead = canRead
+        Task { @MainActor in
+            guard canRead(), let url = try? await Self.file(for: resource, canRead: canRead), canRead() else {
+                Self.fail()
+                return
+            }
+            action(url)
+        }
+    }
+
+    private static func file(for resource: ChatImageResource, canRead: @escaping @MainActor () -> Bool) async throws -> URL {
+        if let file = resource.file { return file }
+        guard let data = resource.data else { throw CocoaError(.fileNoSuchFile) }
+        return try await ChatFileStaging.prepare(data, id: resource.attachment.id, name: resource.attachment.name,
+                                                 canUse: canRead)
+    }
+
+    private static func fail() {
+        #if os(macOS)
+        NSSound.beep()
+        #endif
+    }
+
+    private func copyImage(_ url: URL) {
+        Task {
+            guard let data = await Task.detached(operation: { try? Data(contentsOf: url) }).value,
+                  canRead() else { return Self.fail() }
+            #if os(macOS)
+            let type = UTType(filenameExtension: url.pathExtension) ?? .png
+            let board = NSPasteboard.general
+            board.clearContents()
+            if type.conforms(to: .png) || type.conforms(to: .tiff) {
+                board.setData(data, forType: NSPasteboard.PasteboardType(type.identifier))
+            } else if let image = NSImage(data: data) {
+                board.writeObjects([image])
+            } else { Self.fail() }
+            #else
+            if let image = UIImage(data: data) { UIPasteboard.general.image = image }
+            #endif
+        }
+    }
+
+    #if os(macOS)
+    private func saveFile(_ source: URL) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = resource.attachment.name
+        panel.begin { result in
+            guard result == .OK, let destination = panel.url,
+                  source.standardizedFileURL != destination.standardizedFileURL else { return }
+            Task {
+                let saved = await Task.detached(priority: .userInitiated) { () -> Bool in
+                    let fm = FileManager.default
+                    let temporary = destination.deletingLastPathComponent()
+                        .appendingPathComponent(".tokenstat-image-\(UUID().uuidString)")
+                    defer { try? fm.removeItem(at: temporary) }
+                    do {
+                        try fm.copyItem(at: source, to: temporary)
+                        if fm.fileExists(atPath: destination.path) {
+                            _ = try fm.replaceItemAt(destination, withItemAt: temporary)
+                        } else {
+                            try fm.moveItem(at: temporary, to: destination)
+                        }
+                        return true
+                    } catch { return false }
+                }.value
+                guard !saved else { return }
+                let alert = NSAlert()
+                alert.messageText = L10n.text("common.chat.images.save_failed")
+                alert.runModal()
+            }
+        }
+    }
+    #endif
 }
 
 private struct ChatImageRowsLayout: Layout {
@@ -179,6 +312,12 @@ private struct ChatImageViewerHost: ViewModifier {
     @State private var presentation: ChatImagePresentation?
     func body(content: Content) -> some View {
         content
+            .environment(\.chatImageAccess, ChatImageAccess(
+                hostIsLocal: model.peer == nil && model.savedCopy == nil,
+                canRead: { [reference = model.currentReference] in
+                    guard let reference else { return false }
+                    return model.currentReference == reference && WorkCacheAccess.canRead(reference)
+                }))
             .environment(\.presentChatImages, { files, selected in
                 guard !files.isEmpty else { return }
                 presentation = ChatImagePresentation(reference: model.currentReference, attachments: files, selectedID: selected)

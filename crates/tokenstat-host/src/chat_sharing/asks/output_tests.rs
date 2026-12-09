@@ -261,6 +261,7 @@ fn expired_authority_cannot_append_and_large_unicode_is_split_safely() {
                     media_type: None,
                     size: 1,
                     call_id: None,
+                    path: None,
                 },
             ],
             || Ok(()),
@@ -404,6 +405,7 @@ fn metadata_and_approved_files_remain_bounded_above_the_full_history_limit() {
                 media_type: Some("text/plain".into()),
                 size: 99,
                 call_id: None,
+                path: None,
             });
         }
         f.store

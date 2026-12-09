@@ -14,6 +14,7 @@ actor ChatLocalAttachmentStore {
         let data: Data
         var uploaded: ChatAttachment? = nil
         var external: Bool? = nil
+        var origin: String? = nil
     }
     private struct Upload {
         let id: UUID
@@ -46,7 +47,7 @@ actor ChatLocalAttachmentStore {
         let digest = SHA256.hash(data: Data((key + "|" + id).utf8)).map { String(format: "%02x", $0) }.joined()
         return directory.appendingPathComponent(digest + ".json")
     }
-    func stage(data: Data, name: String, mediaType: String?, reference: WorkReference) throws -> ChatAttachment {
+    func stage(data: Data, name: String, mediaType: String?, reference: WorkReference, origin: String? = nil) throws -> ChatAttachment {
         guard !data.isEmpty, UInt64(data.count) <= ChatFileIO.maximumBytes else { throw Failure.invalid }
         if data.count > Self.maximumBytes {
             _ = try originalAccess.get()
@@ -59,13 +60,13 @@ actor ChatLocalAttachmentStore {
             #else
             try data.write(to: source, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             #endif
-            return try stage(file: source, name: name, mediaType: mediaType, reference: reference)
+            return try stage(file: source, name: name, mediaType: mediaType, reference: reference, origin: origin)
         }
         let attachment = ChatAttachment(id: "local-draft:" + UUID().uuidString, name: name, mediaType: mediaType, size: UInt64(data.count))
         var owner = reference
         owner.anchor = nil
         let url = try location(attachment.id, reference: owner)
-        let encoded = try JSONEncoder().encode(File(reference: owner, attachment: attachment, data: data))
+        let encoded = try JSONEncoder().encode(File(reference: owner, attachment: attachment, data: data, origin: origin))
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         #if os(macOS)
         try encoded.write(to: url, options: .atomic)
@@ -79,19 +80,19 @@ actor ChatLocalAttachmentStore {
         try Self.synchronizeDirectory(directory)
         return attachment
     }
-    func stage(file: URL, name: String, mediaType: String?, reference: WorkReference) throws -> ChatAttachment {
+    func stage(file: URL, name: String, mediaType: String?, reference: WorkReference, origin: String? = nil) throws -> ChatAttachment {
         let access = file.startAccessingSecurityScopedResource()
         defer { if access { file.stopAccessingSecurityScopedResource() } }
         let (size, _) = try ChatFileIO.hash(file)
         let attachment = ChatAttachment(id: "local-draft:" + UUID().uuidString, name: name, mediaType: mediaType, size: size)
-        return try saveExternal(file: file, attachment: attachment, reference: reference, uploaded: nil)
+        return try saveExternal(file: file, attachment: attachment, reference: reference, uploaded: nil, origin: origin)
     }
     func keep(_ attachment: ChatAttachment, file: URL, reference: WorkReference) throws {
         let (size, _) = try ChatFileIO.hash(file)
         guard !Self.isLocal(attachment), size == attachment.size else { throw Failure.invalid }
-        _ = try saveExternal(file: file, attachment: attachment, reference: reference, uploaded: attachment)
+        _ = try saveExternal(file: file, attachment: attachment, reference: reference, uploaded: attachment, origin: nil)
     }
-    private func saveExternal(file: URL, attachment: ChatAttachment, reference: WorkReference, uploaded: ChatAttachment?) throws -> ChatAttachment {
+    private func saveExternal(file: URL, attachment: ChatAttachment, reference: WorkReference, uploaded: ChatAttachment?, origin: String?) throws -> ChatAttachment {
         var owner = reference; owner.anchor = nil
         let url = try location(attachment.id, reference: owner)
         guard !removals.contains(url), uploads[url] == nil,
@@ -108,7 +109,7 @@ actor ChatLocalAttachmentStore {
             #endif
             let handle = try FileHandle(forWritingTo: bytes)
             try handle.synchronize(); try handle.close()
-            let encoded = try JSONEncoder().encode(File(reference: owner, attachment: attachment, data: Data(), uploaded: uploaded, external: true))
+            let encoded = try JSONEncoder().encode(File(reference: owner, attachment: attachment, data: Data(), uploaded: uploaded, external: true, origin: origin))
             try encoded.write(to: url, options: .atomic)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
             let metadata = try FileHandle(forWritingTo: url)
@@ -131,7 +132,10 @@ actor ChatLocalAttachmentStore {
         let activity = OriginalFileCoordination.use(try originalAccess.get(), file: url)
         defer { withExtendedLifetime(activity) {} }
         let file = try load(attachment, reference: reference)
-        if let uploaded = file.uploaded { return uploaded }
+        if let uploaded = file.uploaded {
+            ChatAttachmentOrigins.remember(file.origin, for: uploaded.id)
+            return uploaded
+        }
         let bytes: URL
         let temporary: Bool
         if file.external == true { bytes = url.appendingPathExtension("bytes"); temporary = false }
@@ -151,6 +155,7 @@ actor ChatLocalAttachmentStore {
             let uploaded = try await upload(bytes)
             try Task.checkCancellation()
             guard !Self.isLocal(uploaded) else { throw Failure.invalid }
+            ChatAttachmentOrigins.remember(file.origin, for: uploaded.id)
             var updated = file; updated.uploaded = uploaded
             try JSONEncoder().encode(updated).write(to: url, options: .atomic)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
@@ -191,7 +196,10 @@ actor ChatLocalAttachmentStore {
         let activity = OriginalFileCoordination.use(try originalAccess.get(), file: url)
         defer { withExtendedLifetime(activity) {} }
         let file = try load(attachment, reference: reference)
-        if let uploaded = file.uploaded { return uploaded }
+        if let uploaded = file.uploaded {
+            ChatAttachmentOrigins.remember(file.origin, for: uploaded.id)
+            return uploaded
+        }
         let id = UUID()
         let task = Task {
             defer { uploads[url] = nil }
@@ -334,6 +342,9 @@ actor ChatLocalAttachmentStore {
         try FileManager.default.setAttributes([.posixPermissions:0o600], ofItemAtPath: destination.path)
         return destination
     }
+    func origin(of attachment: ChatAttachment, reference: WorkReference) -> String? {
+        (try? load(attachment, reference: reference))?.origin
+    }
     func contains(_ attachment: ChatAttachment, reference: WorkReference) -> Bool {
         (try? load(attachment, reference: reference)) != nil
     }
@@ -352,5 +363,40 @@ actor ChatLocalAttachmentStore {
                   values.fileSize.map(UInt64.init) == attachment.size else { throw Failure.missing }
         }
         return file
+    }
+}
+
+/// Where a file the person attached came from on this machine, by the id the
+/// host gave it. Kept on this device only and never sent with a message.
+enum ChatAttachmentOrigins {
+    private static let key = "chat.attachmentOrigins"
+    private static let limit = 1000
+    private static let lock = NSLock()
+
+    static func origin(of file: URL?) -> String? {
+        #if os(macOS)
+        guard let file, file.isFileURL else { return nil }
+        let path = file.standardizedFileURL.resolvingSymlinksInPath().path
+        let temporary = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().path
+        return path.hasPrefix(temporary + "/") ? nil : path
+        #else
+        return nil
+        #endif
+    }
+
+    static func remember(_ origin: String?, for id: String) {
+        guard let origin, !id.isEmpty else { return }
+        lock.lock(); defer { lock.unlock() }
+        var pairs = (UserDefaults.standard.array(forKey: key) as? [[String]]) ?? []
+        pairs.removeAll { $0.first == id }
+        pairs.append([id, origin])
+        if pairs.count > limit { pairs.removeFirst(pairs.count - limit) }
+        UserDefaults.standard.set(pairs, forKey: key)
+    }
+
+    static func origin(for id: String) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        let pairs = (UserDefaults.standard.array(forKey: key) as? [[String]]) ?? []
+        return pairs.last { $0.first == id && $0.count == 2 }?[1]
     }
 }

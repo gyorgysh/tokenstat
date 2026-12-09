@@ -2549,6 +2549,9 @@ struct ChatAttachment: Codable, Sendable, Identifiable, Hashable {
     var mediaType: String?
     var size: UInt64?
     var toolCallId: String? = nil
+    var sourcePath: String? = nil
+
+    private enum CodingKeys: String, CodingKey { case id, name, mediaType, size, toolCallId }
 }
 
 struct ChatAttachmentData: Codable, Sendable {

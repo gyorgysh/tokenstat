@@ -74,6 +74,10 @@ pub enum Event {
         size: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         call_id: Option<String>,
+        /// Where the file came from on the host, when it is a file the user
+        /// can find again. Local clients use it to reveal the original.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
     },
     Usage {
         input: u64,

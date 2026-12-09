@@ -18,6 +18,7 @@ struct ChatInboxItem: Sendable {
     var mediaType: String?
     var file: URL? = nil
     var importFailure: String? = nil
+    var origin: URL? = nil
 }
 
 enum ChatInboxDrop: Sendable {
@@ -138,7 +139,8 @@ enum ChatInbox {
                 try FileManager.default.copyItem(at: url, to: snapshot)
                 try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: snapshot.path)
                 return .attachment(ChatInboxItem(data: Data(), name: usableName(url.lastPathComponent),
-                    mediaType: UTType(filenameExtension: url.pathExtension)?.preferredMIMEType, file: snapshot))
+                    mediaType: UTType(filenameExtension: url.pathExtension)?.preferredMIMEType, file: snapshot,
+                    origin: url))
             } catch { return nil }
         }
         guard let data = boundedFileData(from: url), !data.isEmpty else { return nil }
@@ -146,7 +148,8 @@ enum ChatInbox {
             ChatInboxItem(
                 data: data,
                 name: usableName(url.lastPathComponent),
-                mediaType: UTType(filenameExtension: url.pathExtension)?.preferredMIMEType
+                mediaType: UTType(filenameExtension: url.pathExtension)?.preferredMIMEType,
+                origin: url
             )
         ))
     }
@@ -182,7 +185,8 @@ enum ChatInbox {
         return ChatInboxItem(
             data: png,
             name: replacingExtension(item.name, with: "png"),
-            mediaType: "image/png"
+            mediaType: "image/png",
+            origin: item.origin
         )
     }
 

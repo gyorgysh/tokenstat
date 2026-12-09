@@ -5345,7 +5345,7 @@ impl Store {
         }
         let workspace = crate::workspaces::folder(&chat.workspace_id).ok();
         for image in images {
-            let (source, size, media_type, name) = match image.source {
+            let (source, size, media_type, name, origin) = match image.source {
                 Source::Bytes(bytes) => {
                     let Some((mime, extension)) = crate::chat_images::media_type(&bytes) else {
                         continue;
@@ -5356,6 +5356,7 @@ impl Store {
                         size,
                         mime,
                         format!("image.{extension}"),
+                        None,
                     )
                 }
                 Source::File(path) => {
@@ -5388,7 +5389,8 @@ impl Store {
                         .and_then(|name| name.to_str())
                         .map(safe_file_name)
                         .unwrap_or_else(|| format!("image.{extension}"));
-                    (Contents::File(file), metadata.len(), mime, name)
+                    let origin = Some(path.to_string_lossy().into_owned());
+                    (Contents::File(file), metadata.len(), mime, name, origin)
                 }
             };
             if files::ensure_storage(&self.root.join(id), size).is_err() {
@@ -5415,6 +5417,7 @@ impl Store {
                                 media_type: Some(media_type.into()),
                                 size,
                                 call_id: Some(image.call_id),
+                                path: origin,
                             },
                             at_ms: now_ms(),
                             backend: backend.into(),
@@ -5446,17 +5449,19 @@ impl Store {
         let Ok(output_root) = fs::canonicalize(response_output_dir) else {
             return;
         };
-        let output_paths = response_file_paths(text);
+        let project_root = self
+            .get(id)
+            .ok()
+            .and_then(|chat| crate::workspaces::folder(&chat.workspace_id).ok())
+            .and_then(|folder| fs::canonicalize(&folder.path).ok());
+        let output_paths: Vec<(PathBuf, Option<String>)> = response_file_paths(text)
+            .iter()
+            .filter_map(|path| response_source(path, &output_root, project_root.as_deref()))
+            .collect();
         if output_paths.len() > 20 {
             let _ = self.append_with_lifecycle(&lifecycle, id, &StoredEvent::Agent { event: Event::Failed { text: "A reply can attach up to 20 files. Ask the agent to combine or split the remaining files.".into() }, at_ms: now_ms(), backend: backend.into() });
         }
-        for (index, source) in output_paths.into_iter().take(20).enumerate() {
-            let Ok(source) = fs::canonicalize(&source) else {
-                continue;
-            };
-            if source == output_root || !source.starts_with(&output_root) {
-                continue;
-            }
+        for (index, (source, origin)) in output_paths.into_iter().take(20).enumerate() {
             let Ok(link_metadata) = fs::symlink_metadata(&source) else {
                 continue;
             };
@@ -5512,6 +5517,7 @@ impl Store {
                         media_type: media_type_for_path(&source),
                         size: metadata.len(),
                         call_id: None,
+                        path: origin,
                     },
                     at_ms: now_ms(),
                     backend: backend.into(),
@@ -6485,6 +6491,35 @@ fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), String> {
     file.write_all(contents).map_err(|error| error.to_string())
 }
 
+/// Resolves a file an agent linked in its reply. A file inside the output
+/// folder is a copy with no known original. A symbolic link placed in that
+/// folder points at the original, which must be inside the chat's project:
+/// the host follows the link with more access than a sandboxed agent has.
+fn response_source(
+    path: &Path,
+    output_root: &Path,
+    project_root: Option<&Path>,
+) -> Option<(PathBuf, Option<String>)> {
+    let linked = fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+        && path
+            .parent()
+            .and_then(|parent| fs::canonicalize(parent).ok())
+            .is_some_and(|parent| parent.starts_with(output_root));
+    let source = fs::canonicalize(path).ok()?;
+    if linked {
+        let root = project_root?;
+        if source == root || !source.starts_with(root) {
+            return None;
+        }
+        let origin = source.to_string_lossy().into_owned();
+        return Some((source, Some(origin)));
+    }
+    if source == output_root || !source.starts_with(output_root) {
+        return None;
+    }
+    Some((source, None))
+}
+
 fn attachment_event(id: &str, path: &Path) -> Event {
     let name = path
         .file_name()
@@ -6499,6 +6534,7 @@ fn attachment_event(id: &str, path: &Path) -> Event {
         media_type: media_type_for_path(path),
         size,
         call_id: None,
+        path: None,
     }
 }
 
@@ -8800,6 +8836,7 @@ mod tests {
                 media_type: Some("image/png".into()),
                 size: 1,
                 call_id: None,
+                path: None,
             },
             Event::Usage {
                 input: 1,
@@ -15538,6 +15575,7 @@ mod tests {
                 media_type,
                 size,
                 call_id,
+                path: None,
             } => {
                 assert_eq!(id, "att-1");
                 assert_eq!(name, "photo.png");
@@ -16337,6 +16375,68 @@ mod tests {
                 .unwrap(),
             b"glTF model bytes"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_response_file_keeps_its_project_original() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        let output = root.path().join("output");
+        fs::create_dir_all(project.join("assets")).unwrap();
+        fs::create_dir_all(&output).unwrap();
+        let project = fs::canonicalize(project).unwrap();
+        let output = fs::canonicalize(output).unwrap();
+        let original = project.join("assets/icon.png");
+        fs::write(&original, b"png").unwrap();
+        let outside = root.path().join("secret.txt");
+        fs::write(&outside, b"secret").unwrap();
+
+        let link = output.join("icon.png");
+        std::os::unix::fs::symlink(&original, &link).unwrap();
+        let (source, origin) = response_source(&link, &output, Some(&project)).unwrap();
+        assert_eq!(source, original);
+        assert_eq!(origin.as_deref(), original.to_str());
+        assert!(response_source(&link, &output, None).is_none());
+
+        let escape = output.join("secret.txt");
+        std::os::unix::fs::symlink(&outside, &escape).unwrap();
+        assert!(response_source(&escape, &output, Some(&project)).is_none());
+
+        let copy = output.join("copy.png");
+        fs::write(&copy, b"png").unwrap();
+        assert_eq!(
+            response_source(&copy, &output, Some(&project)),
+            Some((copy, None))
+        );
+        assert!(response_source(&original, &output, Some(&project)).is_none());
+    }
+
+    #[test]
+    fn links_to_project_files_do_not_count_toward_the_reply_file_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::at(root.path().join("chat"));
+        conversation_for_receipts(&store, "many-links");
+        let output = root.path().join("agent-output");
+        let project = root.path().join("project");
+        fs::create_dir_all(&output).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        let mut text = String::new();
+        for index in 0..25 {
+            let file = project.join(format!("source-{index}.rs"));
+            fs::write(&file, b"fn main() {}").unwrap();
+            text.push_str(&format!("[source-{index}.rs](<{}>)\n", file.display()));
+        }
+        let answer = output.join("answer.txt");
+        fs::write(&answer, b"answer").unwrap();
+        text.push_str(&format!("[answer.txt](<{}>)", answer.display()));
+        store.record_response_attachments("many-links", "antigravity", &text, &output);
+        let (events, _) = store.events("many-links", 0).unwrap();
+        let kinds: Vec<_> = events
+            .iter()
+            .filter_map(|event| event.pointer("/event/kind").and_then(|kind| kind.as_str()))
+            .collect();
+        assert_eq!(kinds, ["attachment"]);
     }
 
     #[test]

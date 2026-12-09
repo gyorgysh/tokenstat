@@ -462,7 +462,8 @@ extension ChatDisplayItem {
                                 name: agent.name.flatMap { $0.isEmpty ? nil : $0 } ?? L10n.text("apple.chatmodel.attachment.040d2b36"),
                                 mediaType: agent.mediaType,
                                 size: agent.size,
-                                toolCallId: agent.callId
+                                toolCallId: agent.callId,
+                                sourcePath: agent.path
                             )
                         ),
                         sourceBackend: eventBackend

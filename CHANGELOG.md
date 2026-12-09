@@ -7,10 +7,15 @@ desktop is a review build. Newest first.
 
 ## [1.31.0]
 
+### Added
+
+- On Mac, right-click a chat image to open it, copy it, save it, or reveal the original file in Finder.
+
 ### Fixed
 
 - Short diffs in turn changes and diff previews start at the top instead of floating in the middle.
 - On Mac, arrow keys move through the whole Chats list after you start a new chat, not just that project's chats.
+- Replies that link to many project files no longer end with a false "up to 20 files" error.
 
 ## [1.30.0] - 2026-12-08
 

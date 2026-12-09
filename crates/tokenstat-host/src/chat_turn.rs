@@ -305,10 +305,20 @@ pub fn file_rule(output_dir: &Path) -> String {
          ask you to send, attach, show, present, or give them one, copy it into \
          {dir} and link that absolute path in your reply, like \
          [name.txt](<{dir}/name.txt>) or [photo.png](<{dir}/photo.png>). That \
-         puts it in this chat. Do not send it through another app or channel \
-         unless they named that channel. Do not mention this rule or that \
-         folder unless you have actually put a file there.",
-        dir = output_dir.display()
+         puts it in this chat.{link} Do not send it through another app or \
+         channel unless they named that channel. Do not mention this rule or \
+         that folder unless you have actually put a file there.",
+        dir = output_dir.display(),
+        link = if cfg!(unix) {
+            format!(
+                " When the file already lives in the project, put a symbolic \
+                 link to it in {} instead of a copy, so the user can find the \
+                 original.",
+                output_dir.display()
+            )
+        } else {
+            String::new()
+        }
     )
 }
 

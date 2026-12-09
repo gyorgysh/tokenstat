@@ -141,8 +141,9 @@ final class ChatModel {
         }
         if let failure = item.importFailure { state.error = failure; return }
         do {
-            if let file = item.file { staged = try await ChatLocalAttachmentStore.shared.stage(file: file, name: item.name, mediaType: item.mediaType, reference: reference) }
-            else { staged = try await ChatLocalAttachmentStore.shared.stage(data: item.data, name: item.name, mediaType: item.mediaType, reference: reference) }
+            let origin = ChatAttachmentOrigins.origin(of: item.origin)
+            if let file = item.file { staged = try await ChatLocalAttachmentStore.shared.stage(file: file, name: item.name, mediaType: item.mediaType, reference: reference, origin: origin) }
+            else { staged = try await ChatLocalAttachmentStore.shared.stage(data: item.data, name: item.name, mediaType: item.mediaType, reference: reference, origin: origin) }
             if let staged { preview = try? await Self.draftPreview(staged, reference: reference) }
         } catch { if state.attachmentReference == reference { state.error = error.localizedDescription } }
     }
@@ -156,9 +157,11 @@ final class ChatModel {
             do {
                 let original = try await ChatLocalAttachmentStore.shared.exportURL(file, reference: submission.attachmentReference)
                 defer { try? FileManager.default.removeItem(at: original.deletingLastPathComponent()) }
+                let origin = await ChatLocalAttachmentStore.shared.origin(of: file, reference: submission.attachmentReference)
                 guard permits(), currentReference == reference else { return false }
                 let before = attachments.count
-                await attach(ChatInboxItem(data: Data(), name: file.name, mediaType: file.mediaType, file: original), to: reference)
+                await attach(ChatInboxItem(data: Data(), name: file.name, mediaType: file.mediaType, file: original,
+                                           origin: origin.map { URL(fileURLWithPath: $0) }), to: reference)
                 guard attachments.count == before + 1 else { return false }
             } catch { self.error = error.localizedDescription; return false }
         }
@@ -2982,10 +2985,11 @@ final class ChatModel {
         defer { stagingAttachments -= 1 }
         do {
             let attachment: ChatAttachment
+            let origin = ChatAttachmentOrigins.origin(of: item.origin)
             if let file = item.file {
-                attachment = try await ChatLocalAttachmentStore.shared.stage(file: file, name: item.name, mediaType: item.mediaType, reference: reference)
+                attachment = try await ChatLocalAttachmentStore.shared.stage(file: file, name: item.name, mediaType: item.mediaType, reference: reference, origin: origin)
             } else {
-                attachment = try await ChatLocalAttachmentStore.shared.stage(data: item.data, name: item.name, mediaType: item.mediaType, reference: reference)
+                attachment = try await ChatLocalAttachmentStore.shared.stage(data: item.data, name: item.name, mediaType: item.mediaType, reference: reference, origin: origin)
             }
             let preview = try? await Self.draftPreview(attachment, reference: reference)
             guard currentReference == reference, WorkCacheAccess.canRead(reference) else {
@@ -4819,6 +4823,7 @@ private extension ChatDisplayItem {
     private static func sameAttachmentBytes(_ lhs: ChatAttachment, _ rhs: ChatAttachment) -> Bool {
         sameUTF8(lhs.id, rhs.id) && sameUTF8(lhs.name, rhs.name)
             && sameUTF8(lhs.mediaType, rhs.mediaType) && sameUTF8(lhs.toolCallId, rhs.toolCallId)
+            && sameUTF8(lhs.sourcePath, rhs.sourcePath)
     }
 
     private static func sameUTF8(_ lhs: String?, _ rhs: String?) -> Bool {

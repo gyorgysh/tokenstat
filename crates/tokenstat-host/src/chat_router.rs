@@ -2251,6 +2251,7 @@ mod retirement_tests {
                 media_type: None,
                 size: 1,
                 call_id: None,
+                path: None,
             }],
         );
         store
@@ -2273,6 +2274,7 @@ mod retirement_tests {
                     media_type: None,
                     size: 1,
                     call_id: None,
+                    path: None,
                 },
                 Event::Text {
                     delta: "Partial work".into(),
