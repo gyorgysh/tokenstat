@@ -515,7 +515,9 @@ struct RootView: View {
             StoredWidth.write(width, StoredWidth.browserPane)
             applyWidth(for: windowContentWidth)
         }
-        .onAppear { chat.sidebarStep = { stepChatList($0) } }
+        .onChange(of: ObjectIdentifier(chat), initial: true) { _, _ in
+            chat.sidebarStep = { stepChatList($0) }
+        }
         .task(id: needsEdgeWatcher) {
             if needsEdgeWatcher { await watchPointer() }
         }
