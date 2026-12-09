@@ -207,6 +207,7 @@ struct InlineDiffView: View {
                 }
                 .fixedSize(horizontal: true, vertical: false)
             }
+            .defaultScrollAnchor(.topLeading)
             .frame(maxHeight: 260)
             .background(Theme.background, in: RoundedRectangle(cornerRadius: Theme.cardRadius))
             .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius).strokeBorder(Theme.border))

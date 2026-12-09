@@ -81,7 +81,9 @@ struct ClientRecordedTurnReviewView: View {
                         }
                         .padding(Theme.Space.m)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    }.id(file.path)
+                    }
+                    .defaultScrollAnchor(.topLeading)
+                    .id(file.path)
                 }
             }
         }

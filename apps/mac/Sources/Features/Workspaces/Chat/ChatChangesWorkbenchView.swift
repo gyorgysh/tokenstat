@@ -138,6 +138,7 @@ struct RecordedTurnReviewView: View {
                         .padding(Theme.Space.m)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
+                    .defaultScrollAnchor(.topLeading)
                     .id(file.path)
                 }
             }
