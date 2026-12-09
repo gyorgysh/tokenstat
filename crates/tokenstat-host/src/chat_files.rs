@@ -178,6 +178,11 @@ fn remove_partial(path: &Path) -> Result<(), String> {
     }
 }
 
+fn metadata_bytes(path: &Path) -> Result<u64, String> {
+    regular(path)?;
+    Ok(fs::symlink_metadata(path).map_err(|e| e.to_string())?.len())
+}
+
 fn stored_bytes(chat: &Path) -> Result<u64, String> {
     let files = chat.join("files");
     if !files.exists() {
@@ -188,26 +193,28 @@ fn stored_bytes(chat: &Path) -> Result<u64, String> {
     let mut count = 0usize;
     for folder in fs::read_dir(&files).map_err(|e| e.to_string())? {
         let folder = folder.map_err(|e| e.to_string())?;
-        if is_finder_metadata(&folder.file_name()) {
-            continue;
-        }
-        let folder = folder.path();
         count += 1;
         if count > 4096 {
             return Err("this conversation has too many files".into());
         }
+        if is_finder_metadata(&folder.file_name()) {
+            bytes = bytes.saturating_add(metadata_bytes(&folder.path())?);
+            continue;
+        }
+        let folder = folder.path();
         directory(&folder)?;
         for file in fs::read_dir(&folder).map_err(|e| e.to_string())? {
             let file = file.map_err(|e| e.to_string())?;
-            if is_finder_metadata(&file.file_name()) {
-                continue;
-            }
-            let file = file.path();
-            regular(&file)?;
             count += 1;
             if count > 4096 {
                 return Err("this conversation has too many files".into());
             }
+            if is_finder_metadata(&file.file_name()) {
+                bytes = bytes.saturating_add(metadata_bytes(&file.path())?);
+                continue;
+            }
+            let file = file.path();
+            regular(&file)?;
             bytes = bytes.saturating_add(fs::metadata(file).map_err(|e| e.to_string())?.len());
         }
     }

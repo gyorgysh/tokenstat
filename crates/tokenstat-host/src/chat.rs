@@ -6573,6 +6573,7 @@ fn safe_file_name(name: &str) -> String {
 
     let stem = cleaned.split('.').next().unwrap_or("").to_ascii_uppercase();
     if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || files::is_finder_metadata(std::ffi::OsStr::new(cleaned))
         || (stem.len() == 4
             && (stem.starts_with("COM") || stem.starts_with("LPT"))
             && matches!(stem.as_bytes()[3], b'1'..=b'9'))
@@ -16468,6 +16469,19 @@ mod tests {
             let data = store.attachment_data("revealed", &attachment.id).unwrap();
             assert_eq!(crate::base64::decode(&data.data).unwrap(), bytes);
         }
+        assert_eq!(safe_file_name(".DS_Store"), "_.DS_Store");
+        assert_eq!(safe_file_name("._icon.png"), "_._icon.png");
+        let hidden = store
+            .attach(
+                "revealed",
+                "._icon.png",
+                &crate::base64::encode(b"three"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(hidden.name, "_._icon.png");
+        let data = store.attachment_data("revealed", &hidden.id).unwrap();
+        assert_eq!(crate::base64::decode(&data.data).unwrap(), b"three");
     }
 
     #[test]
